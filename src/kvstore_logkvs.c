@@ -13,8 +13,7 @@
 #include "blockdevice_stage.h"
 #include "crc32_ansi.h"
 
-// Differs from older code, whose banks are not read: their versions restarted
-// at every boot and their GC left the old bank valid, so their age is unknown.
+// Not the magic of older code: its banks cannot be ordered by version, so they are not read.
 static const uint32_t kvstore_magic = 0x4C534B32;
 static const char *master_rec_key = "LSKV";
 

@@ -240,7 +240,6 @@ static void test_reboot_after_every_set(blockdevice_t *device) {
         uint8_t bank = context->active_bank;
         assert(kvs->set(kvs, "counter", value, size, 0) == KVSTORE_SUCCESS);
         if (bank != context->active_bank) {
-            // GC invalidated the bank it moved from.
             uint32_t head;
             device->read(device, &head, context->bank_params[bank].address, sizeof(head));
             assert(head == 0);
