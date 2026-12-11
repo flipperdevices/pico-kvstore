@@ -13,10 +13,10 @@
 #include "blockdevice_stage.h"
 #include "crc32_ansi.h"
 
-static const uint32_t kvstore_magic = 0x4C534B56;
+// Differs from older code, whose banks are not read: their versions restarted
+// at every boot and their GC left the old bank valid, so their age is unknown.
+static const uint32_t kvstore_magic = 0x4C534B32;
 static const char *master_rec_key = "LSKV";
-// Master records from older code carry 0: their versions restarted at every boot
-#define KVSTORE_LOGKVS_REVISION 1
 
 static const uint32_t DELETE_FLAG = (1UL << 31);
 static const uint32_t internal_flags = DELETE_FLAG;
@@ -49,7 +49,8 @@ typedef struct {
 static const uint32_t MAX_KEY_SIZE = 128;
 static const size_t MIN_WORK_BUF_SIZE = 64;
 
-static int _set(kvs_t *kvs, const char *key, const void *buffer, size_t size, uint32_t flags);
+static int set_record(kvs_t *kvs, const char *key, const void *buffer, size_t size,
+                      uint32_t flags);
 
 static inline uint32_t align_up(uint32_t val, uint32_t size) {
     return (((val - 1) / size) + 1) * size;
@@ -134,9 +135,9 @@ static int write_master_record(kvs_t *kvs, uint8_t bank, uint16_t version, uint3
     kvs_logkvs_context_t *context = kvs->context;
     (void)bank;
 
-    master_record_data_t master_rec = {.version = version, .kvstore_revision = context->revision};
+    master_record_data_t master_rec = {.version = version};
     *next_offset = context->master_record_offset + context->master_record_size;
-    return _set(kvs, master_rec_key, &master_rec, sizeof(master_rec), 0);
+    return set_record(kvs, master_rec_key, &master_rec, sizeof(master_rec), 0);
 }
 
 static void offset_in_erase_unit(kvs_t *kvs, uint8_t bank, uint32_t offset,
@@ -511,7 +512,7 @@ static int garbage_collection(kvs_t *kvs) {
         return ret;
     }
     // Invalidate the bank GC moved from, so a boot cannot take it. If this
-    // fails, the boot tells the banks apart by revision and version.
+    // fails, the boot takes the bank with the higher version.
     invalidate_bank(kvs, 1 - context->active_bank);
     return KVSTORE_SUCCESS;
 }
@@ -833,7 +834,8 @@ end:
     return ret;
 }
 
-static int _set(kvs_t *kvs, const char *key, const void *buffer, size_t size, uint32_t flags) {
+static int set_record(kvs_t *kvs, const char *key, const void *buffer, size_t size,
+                      uint32_t flags) {
     int ret;
     kvs_inc_set_handle_t handle;
 
@@ -851,6 +853,16 @@ static int _set(kvs_t *kvs, const char *key, const void *buffer, size_t size, ui
         return ret;
     }
     ret = _set_finalize(kvs, &handle);
+    return ret;
+}
+
+static int _set(kvs_t *kvs, const char *key, const void *buffer, size_t size, uint32_t flags) {
+    int ret = set_record(kvs, key, buffer, size, flags);
+    // After a power loss mid-write the log ends in torn bytes: the first record
+    // over them fails its check, and GC moves the log. The retry lands in erased flash.
+    if (ret == KVSTORE_ERROR_INVALID_DATA_DETECTED) {
+        ret = set_record(kvs, key, buffer, size, flags);
+    }
     return ret;
 }
 
@@ -984,19 +996,6 @@ static int _find_close(kvs_t *kvs, kvs_find_t *find_ctx) {
     return KVSTORE_SUCCESS;
 }
 
-// Offset where the log of a bank ends: its first invalid record.
-static uint32_t log_end(kvs_t *kvs, uint8_t bank) {
-    kvs_logkvs_context_t *context = kvs->context;
-    uint32_t offset = context->master_record_offset;
-    uint32_t next_offset, actual_data_size, hash, flags;
-
-    while (read_record(kvs, bank, offset, context->key_buf, NULL, 0, &actual_data_size, 0, true,
-                       false, false, false, &hash, &flags, &next_offset) == KVSTORE_SUCCESS) {
-        offset = next_offset;
-    }
-    return offset;
-}
-
 kvs_t *kvs_logkvs_create(blockdevice_t *bd) {
     uint32_t actual_data_size;
     int ret = KVSTORE_SUCCESS;
@@ -1073,8 +1072,6 @@ kvs_t *kvs_logkvs_create(blockdevice_t *bd) {
     update_bank_params(kvs);
     bank_state_t bank_state[KVSTORE_NUM_BANK];
     uint16_t bank_version[KVSTORE_NUM_BANK] = {0};
-    uint16_t bank_revision[KVSTORE_NUM_BANK] = {0};
-    context->revision = KVSTORE_LOGKVS_REVISION;
 
     size_t _size = (size_t)-1;
     for (uint8_t bank = 0; bank < KVSTORE_NUM_BANK; bank++) {
@@ -1096,7 +1093,6 @@ kvs_t *kvs_logkvs_create(blockdevice_t *bd) {
 
         bank_state[bank] = KVSTORE_BANK_STATE_VALID;
         bank_version[bank] = master_rec.version;
-        bank_revision[bank] = master_rec.kvstore_revision;
 
         context->active_bank = bank;
         context->bank_version = master_rec.version;
@@ -1119,22 +1115,8 @@ kvs_t *kvs_logkvs_create(blockdevice_t *bd) {
     bool both_valid = (bank_state[0] == KVSTORE_BANK_STATE_VALID) &&
                       (bank_state[1] == KVSTORE_BANK_STATE_VALID);
     if (both_valid) {
-        /*
-         * GC stopped before it invalidated the bank it moved from, or older
-         * code, which never invalidated it, ran GC. That code also restarted
-         * the version at every boot, so its versions (revision 0) cannot tell
-         * the banks apart. GC copies only the live records of a full bank, so
-         * the bank it moved to has the shorter log, until it fills up close
-         * to the end itself. Equal logs fall back to revision, then version.
-         */
-        uint32_t end[KVSTORE_NUM_BANK] = {log_end(kvs, 0), log_end(kvs, 1)};
-        if (!(bank_revision[0] && bank_revision[1]) && end[0] != end[1]) {
-            context->active_bank = end[0] < end[1] ? 0 : 1;
-        } else if (!bank_revision[0] != !bank_revision[1]) {
-            context->active_bank = bank_revision[1] ? 1 : 0;
-        } else {
-            context->active_bank = (int16_t)(bank_version[1] - bank_version[0]) > 0 ? 1 : 0;
-        }
+        // GC stopped before it invalidated the bank it moved from: that bank is older.
+        context->active_bank = (int16_t)(bank_version[1] - bank_version[0]) > 0 ? 1 : 0;
         // The next GC writes a version above both.
         context->bank_version =
             (int16_t)(bank_version[1] - bank_version[0]) > 0 ? bank_version[1] : bank_version[0];

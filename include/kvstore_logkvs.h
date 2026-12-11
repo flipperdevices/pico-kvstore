@@ -49,7 +49,6 @@ typedef struct {
     uint32_t master_record_size;
     uint8_t active_bank;
     uint16_t bank_version;
-    uint16_t revision;  // written to master records
     kvs_bank_params_t bank_params[KVSTORE_NUM_BANK];
     kvs_find_t *iterator_table[MAX_OPEN_ITERATORS];
 

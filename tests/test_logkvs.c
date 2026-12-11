@@ -3,6 +3,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "crc32_ansi.h"
 #include "kvstore_logkvs.h"
 #include "pico/stdlib.h"
 #include "utils.h"
@@ -15,6 +16,8 @@ static const char *key2_value2 = "value2 of key 2";
 static const char *key2_value3 = "Val1 value of key 2            ";
 static const char *key3        = "This_is_the_name_of_key3";
 static const char *key3_value1 = "Data value of key 3 is the following";
+
+static const uint32_t magic = 0x4C534B32;
 
 static void setup(blockdevice_t *device) {
     size_t length = device->size(device);
@@ -238,9 +241,9 @@ static void test_reboot_after_every_set(blockdevice_t *device) {
         assert(kvs->set(kvs, "counter", value, size, 0) == KVSTORE_SUCCESS);
         if (bank != context->active_bank) {
             // GC invalidated the bank it moved from.
-            char magic[4];
-            device->read(device, magic, context->bank_params[bank].address, sizeof(magic));
-            assert(memcmp(magic, "VKSL", sizeof(magic)) != 0);
+            uint32_t head;
+            device->read(device, &head, context->bank_params[bank].address, sizeof(head));
+            assert(head == 0);
             collections++;
         }
 
@@ -253,77 +256,10 @@ static void test_reboot_after_every_set(blockdevice_t *device) {
     printf(COLOR_GREEN("ok\n"));
 }
 
-// The other bank is invalidated by zeroing its master record, not by an
-// erase: the records after it are still there.
-static bool zeroed_not_erased(blockdevice_t *device, kvs_t *kvs) {
-    kvs_logkvs_context_t *context = kvs->context;
-    uint8_t head[64];
-    device->read(device, head, context->bank_params[1 - context->active_bank].address,
-                 sizeof(head));
-    for (uint32_t k = 0; k < context->master_record_size; k++) {
-        if (head[k] != 0) {
-            return false;
-        }
-    }
-    return head[context->master_record_size] != 0xFF;
-}
-
-/*
- * Older code left the bank GC moved from valid and restarted the bank
- * version from 0 at every boot, so the stale bank may carry the same or a
- * higher version than the bank GC moved to.
- */
-static void test_stale_bank_from_older_code(blockdevice_t *device, int collections_before,
-                                            uint16_t restart_version) {
-    test_printf("stale bank %d, GC version restarted at %u", collections_before % 2,
-                restart_version);
-    setup(device);
-    blockdevice_t view = *device;
-    view.deinit = keep_device;
-
-    kvs_t *kvs = reboot(NULL, &view);
-    kvs_logkvs_context_t *context = kvs->context;
-    context->revision = 0;
-    uint8_t *unit = malloc(device->erase_size);
-    const char constant[] = "set once";
-    assert(kvs->set(kvs, "constant", constant, sizeof(constant), 0) == KVSTORE_SUCCESS);
-
-    // The bank to leave carries version collections_before + 1.
-    uint32_t i = 0;
-    for (int collections = 0; collections < collections_before; i++) {
-        uint8_t bank = context->active_bank;
-        assert(kvs->set(kvs, "counter", &i, sizeof(i), 0) == KVSTORE_SUCCESS);
-        collections += bank != context->active_bank;
-    }
-    // The next GC as older code ran it: the version restarted, the old bank kept.
-    uint8_t stale = context->active_bank;
-    bd_size_t stale_address = context->bank_params[stale].address;
-    do {
-        device->read(device, unit, stale_address, device->erase_size);
-        context->bank_version = restart_version;
-        i++;
-        assert(kvs->set(kvs, "counter", &i, sizeof(i), 0) == KVSTORE_SUCCESS);
-    } while (context->active_bank == stale);
-    device->erase(device, stale_address, device->erase_size);
-    device->program(device, unit, stale_address, device->erase_size);
-    free(unit);
-
-    kvs = reboot(kvs, &view);
-    assert_value(kvs, "counter", &i, sizeof(i));
-    assert_value(kvs, "constant", constant, sizeof(constant));
-    assert(zeroed_not_erased(device, kvs));
-
-    // Later boots agree.
-    kvs = reboot(kvs, &view);
-    assert_value(kvs, "counter", &i, sizeof(i));
-    kvs_logkvs_free(kvs);
-    printf(COLOR_GREEN("ok\n"));
-}
-
 /*
  * Power lost before GC zeroed the master record of the bank it moved from.
- * Both banks are valid and of this revision, and the stale one has the shorter
- * log: the version must decide.
+ * Both banks are valid, and the stale one has the shorter log: the version
+ * must decide.
  */
 static void test_torn_invalidation(blockdevice_t *device) {
     test_printf("GC invalidation torn by a power loss");
@@ -359,46 +295,18 @@ static void test_torn_invalidation(blockdevice_t *device) {
     printf(COLOR_GREEN("ok\n"));
 }
 
-/*
- * The first GC of this code after older code: the bank it moves to carries
- * this revision, the one it leaves does not, and invalidating that is torn.
- */
-static void test_torn_first_gc(blockdevice_t *device) {
-    test_printf("first GC after older code, invalidation torn");
-    setup(device);
-    blockdevice_t view = *device;
-    view.deinit = keep_device;
-
-    kvs_t *kvs = reboot(NULL, &view);
-    kvs_logkvs_context_t *context = kvs->context;
-    context->revision = 0;
-    // Two GCs, so that older code leaves its data in bank 0
-    uint32_t i = 0;
-    for (int collections = 0; collections < 2; i++) {
-        uint8_t bank = context->active_bank;
-        assert(kvs->set(kvs, "counter", &i, sizeof(i), 0) == KVSTORE_SUCCESS);
-        collections += bank != context->active_bank;
+// Programs as NOR flash does: a program only clears bits.
+static blockdevice_t *nor_device;
+static int nor_program(blockdevice_t *device, const void *buffer, bd_size_t addr, bd_size_t size) {
+    (void)device;
+    uint8_t *merged = malloc(size);
+    nor_device->read(nor_device, merged, addr, size);
+    for (bd_size_t k = 0; k < size; k++) {
+        merged[k] &= ((const uint8_t *)buffer)[k];
     }
-
-    kvs = reboot(kvs, &view);
-    context = kvs->context;
-    size_t unit = device->erase_size;
-    bd_size_t old = context->bank_params[0].address;
-    uint8_t *head = malloc(unit);
-    do {
-        device->read(device, head, old, unit);
-        i++;
-        assert(kvs->set(kvs, "counter", &i, sizeof(i), 0) == KVSTORE_SUCCESS);
-    } while (context->active_bank == 0);
-    // The zeroing of its master record never happened
-    device->erase(device, old, unit);
-    device->program(device, head, old, unit);
-    free(head);
-
-    kvs = reboot(kvs, &view);
-    assert_value(kvs, "counter", &i, sizeof(i));
-    kvs_logkvs_free(kvs);
-    printf(COLOR_GREEN("ok\n"));
+    int ret = nor_device->program(nor_device, merged, addr, size);
+    free(merged);
+    return ret;
 }
 
 /*
@@ -410,6 +318,8 @@ static void test_torn_header(blockdevice_t *device) {
     setup(device);
     blockdevice_t view = *device;
     view.deinit = keep_device;
+    nor_device = device;
+    view.program = nor_program;
 
     kvs_t *kvs = reboot(NULL, &view);
     kvs_logkvs_context_t *context = kvs->context;
@@ -420,56 +330,65 @@ static void test_torn_header(blockdevice_t *device) {
     i--;
     bd_size_t end = context->bank_params[context->active_bank].address + context->free_space_offset;
     kvs_logkvs_free(kvs);
-    const uint32_t header[] = {0x4C534B56, 24, 0, 4, 0xFFFFFF04};
+    const uint32_t header[] = {magic, 24, 0, 4, 0xFFFFFF04};
     device->program(device, header, end, 17);
 
     kvs = reboot(NULL, &view);
+    assert_value(kvs, "counter", &i, sizeof(i));
+    // The first set lands on the torn bytes
+    i++;
+    assert(kvs->set(kvs, "counter", &i, sizeof(i), 0) == KVSTORE_SUCCESS);
+    assert_value(kvs, "counter", &i, sizeof(i));
+    kvs = reboot(kvs, &view);
     assert_value(kvs, "counter", &i, sizeof(i));
     kvs_logkvs_free(kvs);
     printf(COLOR_GREEN("ok\n"));
 }
 
+// Programs one record in the format of older code, which had another magic.
+static bd_size_t program_older_record(blockdevice_t *device, bd_size_t offset, const char *key,
+                                      const void *data, uint32_t data_size) {
+    struct {
+        uint32_t magic;
+        uint16_t header_size;
+        uint16_t revision;
+        uint32_t flags;
+        uint16_t key_size;
+        uint32_t data_size;
+        uint32_t crc;
+    } header = {0x4C534B56, sizeof(header), 0, 0, strlen(key), data_size, 0};
+    assert(sizeof(header) == 24);
+    uint32_t crc = crc32_ansi_update_block(CRC32_ANSI_INIT, &header, sizeof(header) - sizeof(crc));
+    crc = crc32_ansi_update_block(crc, key, header.key_size);
+    header.crc = crc32_ansi_update_block(crc, data, data_size);
+    device->program(device, &header, offset, sizeof(header));
+    device->program(device, key, offset + sizeof(header), header.key_size);
+    device->program(device, data, offset + sizeof(header) + header.key_size, data_size);
+    return offset + sizeof(header) + header.key_size + data_size;
+}
+
 /*
- * Older code run again over a bank of this revision: its GC restarts the
- * version and leaves this bank valid. Back on this code, its bank is newer.
+ * Banks of older code are not read: their age cannot be told, so the store
+ * starts empty, and stays so after a reboot.
  */
-static void test_older_code_in_between(blockdevice_t *device) {
-    test_printf("older code run in between");
+static void test_older_format_ignored(blockdevice_t *device) {
+    test_printf("older format ignored");
     setup(device);
     blockdevice_t view = *device;
     view.deinit = keep_device;
 
+    const uint16_t master[2] = {1, 0};
+    const uint32_t old = 77;
+    bd_size_t offset = program_older_record(device, 0, "LSKV", master, sizeof(master));
+    program_older_record(device, offset, "counter", &old, sizeof(old));
+
     kvs_t *kvs = reboot(NULL, &view);
-    kvs_logkvs_context_t *context = kvs->context;
-    uint32_t i = 0;
-    for (int collections = 0; collections < 2; i++) {
-        uint8_t bank = context->active_bank;
-        assert(kvs->set(kvs, "counter", &i, sizeof(i), 0) == KVSTORE_SUCCESS);
-        collections += bank != context->active_bank;
-    }
-
-    kvs = reboot(kvs, &view);
-    context = kvs->context;
-    context->revision = 0;
-    context->bank_version = 0;
-    size_t unit = device->erase_size;
-    uint8_t current = context->active_bank;
-    bd_size_t address = context->bank_params[current].address;
-    uint8_t *head = malloc(unit);
-    do {
-        device->read(device, head, address, unit);
-        i++;
-        assert(kvs->set(kvs, "counter", &i, sizeof(i), 0) == KVSTORE_SUCCESS);
-    } while (context->active_bank == current);
-    // Older code left this bank valid
-    device->erase(device, address, unit);
-    device->program(device, head, address, unit);
-    free(head);
-    for (int k = 0; k < 5; k++) {
-        i++;
-        assert(kvs->set(kvs, "counter", &i, sizeof(i), 0) == KVSTORE_SUCCESS);
-    }
-
+    uint32_t value = 0;
+    size_t size = 0;
+    assert(kvs->get(kvs, "counter", &value, sizeof(value), &size, 0) ==
+           KVSTORE_ERROR_ITEM_NOT_FOUND);
+    const uint32_t i = 5;
+    assert(kvs->set(kvs, "counter", &i, sizeof(i), 0) == KVSTORE_SUCCESS);
     kvs = reboot(kvs, &view);
     assert_value(kvs, "counter", &i, sizeof(i));
     kvs_logkvs_free(kvs);
@@ -502,15 +421,8 @@ void test_kvstore_logkvs(void) {
     device = blockdevice_test_create();
     test_reboot_after_every_set(device);
     test_torn_invalidation(device);
-    test_torn_first_gc(device);
     test_torn_header(device);
-    test_older_code_in_between(device);
-    // Restarted at 0 the bank moved to gets version 1: lower than the stale
-    // bank's 2 or 3. Restarted one below the stale version it gets the same.
-    for (int collections = 1; collections <= 2; collections++) {
-        test_stale_bank_from_older_code(device, collections, 0);
-        test_stale_bank_from_older_code(device, collections, collections);
-    }
+    test_older_format_ignored(device);
     cleanup(device);
     blockdevice_test_free(device);
 }
