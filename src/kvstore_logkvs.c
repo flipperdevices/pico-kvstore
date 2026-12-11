@@ -81,7 +81,6 @@ static void update_bank_params(kvs_t *kvs) {
     bd_size_t bd_size = MIN(context->device->size(context->device), 0x80000000L);
 
     memset(context->bank_params, 0, sizeof(context->bank_params));
-    // Half the device each, in whole erase units
     bd_size_t erase_size = context->device->erase_size;
     size_t bank0_size = bd_size / 2 / erase_size * erase_size;
     size_t bank1_size = bank0_size;
@@ -1071,8 +1070,8 @@ kvs_t *kvs_logkvs_create(blockdevice_t *bd) {
          * GC stopped before it invalidated the bank it moved from, or older
          * code, which never invalidated it, ran GC. That code also restarted
          * the version at every boot, so the versions cannot tell the banks
-         * apart. GC moves away from a bank only when it is full and leaves the
-         * other with the live records alone, so the shorter log is the newer.
+         * apart. GC copies only the live records of a bank, so the bank it
+         * moved to never has the longer log; equal logs fall back to versions.
          */
         uint32_t end[KVSTORE_NUM_BANK] = {log_end(kvs, 0), log_end(kvs, 1)};
         if (end[0] != end[1]) {
