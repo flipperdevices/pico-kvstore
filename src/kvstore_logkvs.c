@@ -15,6 +15,8 @@
 
 static const uint32_t kvstore_magic = 0x4C534B56;
 static const char *master_rec_key = "LSKV";
+// Master records from older code carry 0: their versions restarted at every boot
+#define KVSTORE_LOGKVS_REVISION 1
 
 static const uint32_t DELETE_FLAG = (1UL << 31);
 static const uint32_t internal_flags = DELETE_FLAG;
@@ -132,7 +134,7 @@ static int write_master_record(kvs_t *kvs, uint8_t bank, uint16_t version, uint3
     kvs_logkvs_context_t *context = kvs->context;
     (void)bank;
 
-    master_record_data_t master_rec = {.version = version};
+    master_record_data_t master_rec = {.version = version, .kvstore_revision = context->revision};
     *next_offset = context->master_record_offset + context->master_record_size;
     return _set(kvs, master_rec_key, &master_rec, sizeof(master_rec), 0);
 }
@@ -483,7 +485,7 @@ static int garbage_collection(kvs_t *kvs) {
         return ret;
     }
     // Invalidate the bank GC moved from, so a boot cannot take it. If this
-    // fails, the boot still tells the banks apart (see kvs_logkvs_create).
+    // fails or stops halfway, the boot tells the banks apart by their versions.
     reset_bank(kvs, 1 - context->active_bank);
     return KVSTORE_SUCCESS;
 }
@@ -1045,6 +1047,8 @@ kvs_t *kvs_logkvs_create(blockdevice_t *bd) {
     update_bank_params(kvs);
     bank_state_t bank_state[KVSTORE_NUM_BANK];
     uint16_t bank_version[KVSTORE_NUM_BANK] = {0};
+    uint16_t bank_revision[KVSTORE_NUM_BANK] = {0};
+    context->revision = KVSTORE_LOGKVS_REVISION;
 
     size_t _size = (size_t)-1;
     for (uint8_t bank = 0; bank < KVSTORE_NUM_BANK; bank++) {
@@ -1066,6 +1070,7 @@ kvs_t *kvs_logkvs_create(blockdevice_t *bd) {
 
         bank_state[bank] = KVSTORE_BANK_STATE_VALID;
         bank_version[bank] = master_rec.version;
+        bank_revision[bank] = master_rec.kvstore_revision;
 
         context->active_bank = bank;
         context->bank_version = master_rec.version;
@@ -1091,12 +1096,14 @@ kvs_t *kvs_logkvs_create(blockdevice_t *bd) {
         /*
          * GC stopped before it invalidated the bank it moved from, or older
          * code, which never invalidated it, ran GC. That code also restarted
-         * the version at every boot, so the versions cannot tell the banks
-         * apart. GC copies only the live records of a bank, so the bank it
-         * moved to never has the longer log; equal logs fall back to versions.
+         * the version at every boot, so its versions (revision 0) cannot tell
+         * the banks apart. GC copies only the live records of a bank, so the
+         * bank it moved to never has the longer log; equal logs fall back to
+         * versions.
          */
+        bool versions_trusted = bank_revision[0] && bank_revision[1];
         uint32_t end[KVSTORE_NUM_BANK] = {log_end(kvs, 0), log_end(kvs, 1)};
-        if (end[0] != end[1]) {
+        if (!versions_trusted && end[0] != end[1]) {
             context->active_bank = end[0] < end[1] ? 0 : 1;
         } else {
             context->active_bank = (int16_t)(bank_version[1] - bank_version[0]) > 0 ? 1 : 0;

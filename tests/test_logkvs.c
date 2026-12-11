@@ -285,6 +285,7 @@ static void test_stale_bank_from_older_code(blockdevice_t *device, int collectio
     do {
         device->read(device, unit, stale_address, device->erase_size);
         context->bank_version = restart_version;
+        context->revision = 0;
         i++;
         assert(kvs->set(kvs, "counter", &i, sizeof(i), 0) == KVSTORE_SUCCESS);
     } while (context->active_bank == stale);
@@ -303,6 +304,45 @@ static void test_stale_bank_from_older_code(blockdevice_t *device, int collectio
     context = kvs->context;
     assert(context->active_bank != stale);
     assert_value(kvs, "counter", &i, sizeof(i));
+    kvs_logkvs_free(kvs);
+    printf(COLOR_GREEN("ok\n"));
+}
+
+/*
+ * Power lost while GC erased the bank it moved from: its master record is
+ * intact, the records after it are not, so its log looks the shorter one.
+ */
+static void test_torn_invalidation(blockdevice_t *device) {
+    test_printf("GC invalidation torn by a power loss");
+    setup(device);
+    blockdevice_t view = *device;
+    view.deinit = keep_device;
+
+    kvs_t *kvs = reboot(NULL, &view);
+    kvs_logkvs_context_t *context = kvs->context;
+    size_t unit = device->erase_size;
+    uint8_t *head = malloc(unit);
+    const char constant[] = "set once";
+    assert(kvs->set(kvs, "constant", constant, sizeof(constant), 0) == KVSTORE_SUCCESS);
+    uint32_t i = 0;
+    do {
+        i++;
+        assert(kvs->set(kvs, "counter", &i, sizeof(i), 0) == KVSTORE_SUCCESS);
+        if (context->active_bank == 0 && context->free_space_offset < 2 * unit) {
+            device->read(device, head, 0, unit);
+        }
+    } while (context->active_bank == 0);
+    // Keep the master record, erase the rest of the sector
+    memset(head + context->master_record_size, 0xFF, unit - context->master_record_size);
+    device->erase(device, 0, unit);
+    device->program(device, head, 0, unit);
+    free(head);
+
+    kvs = reboot(kvs, &view);
+    context = kvs->context;
+    assert(context->active_bank == 1);
+    assert_value(kvs, "counter", &i, sizeof(i));
+    assert_value(kvs, "constant", constant, sizeof(constant));
     kvs_logkvs_free(kvs);
     printf(COLOR_GREEN("ok\n"));
 }
@@ -332,6 +372,7 @@ void test_kvstore_logkvs(void) {
 
     device = blockdevice_test_create();
     test_reboot_after_every_set(device);
+    test_torn_invalidation(device);
     // Restarted at 0 the bank moved to gets version 1: lower than the stale
     // bank's 2 or 3. Restarted one below the stale version it gets the same.
     for (int collections = 1; collections <= 2; collections++) {
