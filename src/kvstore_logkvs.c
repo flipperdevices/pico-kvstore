@@ -1118,16 +1118,15 @@ kvs_t *kvs_logkvs_create(blockdevice_t *bd) {
          * GC stopped before it invalidated the bank it moved from, or older
          * code, which never invalidated it, ran GC. That code also restarted
          * the version at every boot, so its versions (revision 0) cannot tell
-         * the banks apart. GC copies only the live records of a bank, so the
-         * bank it moved to never has the longer log; equal logs fall back to
-         * versions.
+         * the banks apart. GC copies only the live records of a full bank, so
+         * the bank it moved to has the shorter log, until it fills up close
+         * to the end itself. Equal logs fall back to revision, then version.
          */
         uint32_t end[KVSTORE_NUM_BANK] = {log_end(kvs, 0), log_end(kvs, 1)};
-        if (!bank_revision[0] != !bank_revision[1]) {
-            // Only a GC of this code writes a revision next to an older one
-            context->active_bank = bank_revision[1] ? 1 : 0;
-        } else if (!bank_revision[0] && !bank_revision[1] && end[0] != end[1]) {
+        if (!(bank_revision[0] && bank_revision[1]) && end[0] != end[1]) {
             context->active_bank = end[0] < end[1] ? 0 : 1;
+        } else if (!bank_revision[0] != !bank_revision[1]) {
+            context->active_bank = bank_revision[1] ? 1 : 0;
         } else {
             context->active_bank = (int16_t)(bank_version[1] - bank_version[0]) > 0 ? 1 : 0;
         }
@@ -1150,6 +1149,9 @@ end:
     return kvs;
 
 fail:
+    if (context->device) {
+        blockdevice_stage_free(context->device);
+    }
     free(context->work_buf);
     free(context->key_buf);
     free(context->inc_set_handle);

@@ -344,8 +344,7 @@ static void test_torn_invalidation(blockdevice_t *device) {
             device->read(device, head, 0, unit);
         }
     } while (context->active_bank == 0);
-    // Keep the master record, erase the rest of the sector
-    memset(head + context->master_record_size, 0xFF, unit - context->master_record_size);
+    // The zeroing of its master record never happened
     device->erase(device, 0, unit);
     device->program(device, head, 0, unit);
     free(head);
@@ -385,13 +384,12 @@ static void test_torn_first_gc(blockdevice_t *device) {
     size_t unit = device->erase_size;
     bd_size_t old = context->bank_params[0].address;
     uint8_t *head = malloc(unit);
-    device->read(device, head, old, unit);
     do {
+        device->read(device, head, old, unit);
         i++;
         assert(kvs->set(kvs, "counter", &i, sizeof(i), 0) == KVSTORE_SUCCESS);
     } while (context->active_bank == 0);
-    // Keep the master record, erase the rest of the sector
-    memset(head + context->master_record_size, 0xFF, unit - context->master_record_size);
+    // The zeroing of its master record never happened
     device->erase(device, old, unit);
     device->program(device, head, old, unit);
     free(head);
@@ -430,6 +428,53 @@ static void test_torn_header(blockdevice_t *device) {
     printf(COLOR_GREEN("ok\n"));
 }
 
+/*
+ * Older code run again over a bank of this revision: its GC restarts the
+ * version and leaves this bank valid. Back on this code, its bank is newer.
+ */
+static void test_older_code_in_between(blockdevice_t *device) {
+    test_printf("older code run in between");
+    setup(device);
+    blockdevice_t view = *device;
+    view.deinit = keep_device;
+
+    kvs_t *kvs = reboot(NULL, &view);
+    kvs_logkvs_context_t *context = kvs->context;
+    uint32_t i = 0;
+    for (int collections = 0; collections < 2; i++) {
+        uint8_t bank = context->active_bank;
+        assert(kvs->set(kvs, "counter", &i, sizeof(i), 0) == KVSTORE_SUCCESS);
+        collections += bank != context->active_bank;
+    }
+
+    kvs = reboot(kvs, &view);
+    context = kvs->context;
+    context->revision = 0;
+    context->bank_version = 0;
+    size_t unit = device->erase_size;
+    uint8_t current = context->active_bank;
+    bd_size_t address = context->bank_params[current].address;
+    uint8_t *head = malloc(unit);
+    do {
+        device->read(device, head, address, unit);
+        i++;
+        assert(kvs->set(kvs, "counter", &i, sizeof(i), 0) == KVSTORE_SUCCESS);
+    } while (context->active_bank == current);
+    // Older code left this bank valid
+    device->erase(device, address, unit);
+    device->program(device, head, address, unit);
+    free(head);
+    for (int k = 0; k < 5; k++) {
+        i++;
+        assert(kvs->set(kvs, "counter", &i, sizeof(i), 0) == KVSTORE_SUCCESS);
+    }
+
+    kvs = reboot(kvs, &view);
+    assert_value(kvs, "counter", &i, sizeof(i));
+    kvs_logkvs_free(kvs);
+    printf(COLOR_GREEN("ok\n"));
+}
+
 void test_kvstore_logkvs(void) {
 #if PICO_ON_DEVICE
     printf("Log Key-Value Store, Flash memory:\n");
@@ -458,6 +503,7 @@ void test_kvstore_logkvs(void) {
     test_torn_invalidation(device);
     test_torn_first_gc(device);
     test_torn_header(device);
+    test_older_code_in_between(device);
     // Restarted at 0 the bank moved to gets version 1: lower than the stale
     // bank's 2 or 3. Restarted one below the stale version it gets the same.
     for (int collections = 1; collections <= 2; collections++) {
