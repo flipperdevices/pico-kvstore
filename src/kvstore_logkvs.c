@@ -493,6 +493,11 @@ static int garbage_collection(kvs_t *kvs) {
         ram_index[ind].bd_offset = to_offset;
         to_offset = to_next_offset;
     }
+    // The records must reach the flash before the master record that makes
+    // the bank valid: one torn page could otherwise keep the master record only.
+    ret = context->device->sync(context->device);
+    if (ret)
+        return ret;
     free_space_offset = context->free_space_offset;
     to_offset = to_next_offset;
     context->free_space_offset = to_next_offset;
