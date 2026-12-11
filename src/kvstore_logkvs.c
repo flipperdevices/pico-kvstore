@@ -482,6 +482,9 @@ static int garbage_collection(kvs_t *kvs) {
         context->free_space_offset = free_space_offset;
         return ret;
     }
+    // Invalidate the bank GC moved from, so a boot cannot take it. If this
+    // fails, the boot still tells the banks apart (see kvs_logkvs_create).
+    reset_bank(kvs, 1 - context->active_bank);
     return KVSTORE_SUCCESS;
 }
 
@@ -953,6 +956,19 @@ static int _find_close(kvs_t *kvs, kvs_find_t *find_ctx) {
     return KVSTORE_SUCCESS;
 }
 
+// Offset where the log of a bank ends: its first invalid record.
+static uint32_t log_end(kvs_t *kvs, uint8_t bank) {
+    kvs_logkvs_context_t *context = kvs->context;
+    uint32_t offset = context->master_record_offset;
+    uint32_t next_offset, actual_data_size, hash, flags;
+
+    while (read_record(kvs, bank, offset, context->key_buf, NULL, 0, &actual_data_size, 0, true,
+                       false, false, false, &hash, &flags, &next_offset) == KVSTORE_SUCCESS) {
+        offset = next_offset;
+    }
+    return offset;
+}
+
 kvs_t *kvs_logkvs_create(blockdevice_t *bd) {
     uint32_t actual_data_size;
     int ret = KVSTORE_SUCCESS;
@@ -1028,6 +1044,7 @@ kvs_t *kvs_logkvs_create(blockdevice_t *bd) {
 
     update_bank_params(kvs);
     bank_state_t bank_state[KVSTORE_NUM_BANK];
+    uint16_t bank_version[KVSTORE_NUM_BANK] = {0};
 
     size_t _size = (size_t)-1;
     for (uint8_t bank = 0; bank < KVSTORE_NUM_BANK; bank++) {
@@ -1048,8 +1065,10 @@ kvs_t *kvs_logkvs_create(blockdevice_t *bd) {
         }
 
         bank_state[bank] = KVSTORE_BANK_STATE_VALID;
+        bank_version[bank] = master_rec.version;
 
         context->active_bank = bank;
+        context->bank_version = master_rec.version;
     }
     if ((bank_state[0] == KVSTORE_BANK_STATE_INVALID) &&
         (bank_state[1] == KVSTORE_BANK_STATE_INVALID)) {
@@ -1066,15 +1085,34 @@ kvs_t *kvs_logkvs_create(blockdevice_t *bd) {
         goto end;
     }
 
-    if ((bank_state[0] == KVSTORE_BANK_STATE_VALID) &&
-        (bank_state[1] == KVSTORE_BANK_STATE_VALID)) {
-        ;  //
+    bool both_valid = (bank_state[0] == KVSTORE_BANK_STATE_VALID) &&
+                      (bank_state[1] == KVSTORE_BANK_STATE_VALID);
+    if (both_valid) {
+        /*
+         * GC stopped before it invalidated the bank it moved from, or older
+         * code, which never invalidated it, ran GC. That code also restarted
+         * the version at every boot, so the versions cannot tell the banks
+         * apart. GC moves away from a bank only when it is full and leaves the
+         * other with the live records alone, so the shorter log is the newer.
+         */
+        uint32_t end[KVSTORE_NUM_BANK] = {log_end(kvs, 0), log_end(kvs, 1)};
+        if (end[0] != end[1]) {
+            context->active_bank = end[0] < end[1] ? 0 : 1;
+        } else {
+            context->active_bank = (int16_t)(bank_version[1] - bank_version[0]) > 0 ? 1 : 0;
+        }
+        // The next GC writes a version above both.
+        context->bank_version =
+            (int16_t)(bank_version[1] - bank_version[0]) > 0 ? bank_version[1] : bank_version[0];
     }
 
     context->free_space_offset = _size;
     ret = build_ram_index(kvs);
     if ((ret != KVSTORE_SUCCESS) && (ret != KVSTORE_ERROR_INVALID_DATA_DETECTED)) {
         goto fail;
+    }
+    if (both_valid) {
+        reset_bank(kvs, 1 - context->active_bank);
     }
 
 end:

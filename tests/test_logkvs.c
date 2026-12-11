@@ -1,6 +1,7 @@
 #include <assert.h>
 #include <ctype.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "kvstore_logkvs.h"
 #include "pico/stdlib.h"
@@ -188,6 +189,124 @@ static void test_various_size_value_garbage_collection(kvs_t *kvs) {
     }
 }
 
+static int keep_device(blockdevice_t *device) {
+    (void)device;
+    return BD_ERROR_OK;
+}
+
+/*
+ * A reboot: a new store on the same storage. Freeing a store deinits its
+ * device, which drops a heap device's storage, so the store runs on a copy
+ * of the device whose deinit keeps it.
+ */
+static kvs_t *reboot(kvs_t *kvs, blockdevice_t *view) {
+    if (kvs)
+        kvs_logkvs_free(kvs);
+    kvs = kvs_logkvs_create(view);
+    assert(kvs != NULL);
+    return kvs;
+}
+
+static void assert_value(kvs_t *kvs, const char *key, const void *expected, size_t expected_size) {
+    char buffer[64];
+    size_t size = 0;
+    int result = kvs->get(kvs, key, buffer, sizeof(buffer), &size, 0);
+    assert(result == KVSTORE_SUCCESS);
+    assert(size == expected_size);
+    assert(memcmp(buffer, expected, size) == 0);
+}
+
+static void test_reboot_after_every_set(blockdevice_t *device) {
+    test_printf("reboot after every set, 4 GCs");
+    setup(device);
+    blockdevice_t view = *device;
+    view.deinit = keep_device;
+
+    kvs_t *kvs = reboot(NULL, &view);
+    kvs_logkvs_context_t *context = kvs->context;
+    const char constant[] = "set once";
+    assert(kvs->set(kvs, "constant", constant, sizeof(constant), 0) == KVSTORE_SUCCESS);
+
+    // Values of 1..37 bytes end the log at every distance from the bank end,
+    // also closer than a record header.
+    char value[37];
+    int collections = 0;
+    for (uint32_t i = 0; collections < 4; i++) {
+        size_t size = 1 + i % sizeof(value);
+        memset(value, 'a' + i % 26, size);
+        uint8_t bank = context->active_bank;
+        assert(kvs->set(kvs, "counter", value, size, 0) == KVSTORE_SUCCESS);
+        if (bank != context->active_bank) {
+            // GC invalidated the bank it moved from.
+            char magic[4];
+            device->read(device, magic, context->bank_params[bank].address, sizeof(magic));
+            assert(memcmp(magic, "VKSL", sizeof(magic)) != 0);
+            collections++;
+        }
+
+        kvs = reboot(kvs, &view);
+        context = kvs->context;
+        assert_value(kvs, "counter", value, size);
+        assert_value(kvs, "constant", constant, sizeof(constant));
+    }
+    kvs_logkvs_free(kvs);
+    printf(COLOR_GREEN("ok\n"));
+}
+
+/*
+ * Older code left the bank GC moved from valid and restarted the bank
+ * version from 0 at every boot, so the stale bank may carry the same or a
+ * higher version than the bank GC moved to.
+ */
+static void test_stale_bank_from_older_code(blockdevice_t *device, int collections_before,
+                                            uint16_t restart_version) {
+    test_printf("stale bank %d, GC version restarted at %u", collections_before % 2,
+                restart_version);
+    setup(device);
+    blockdevice_t view = *device;
+    view.deinit = keep_device;
+
+    kvs_t *kvs = reboot(NULL, &view);
+    kvs_logkvs_context_t *context = kvs->context;
+    uint8_t *unit = malloc(device->erase_size);
+    const char constant[] = "set once";
+    assert(kvs->set(kvs, "constant", constant, sizeof(constant), 0) == KVSTORE_SUCCESS);
+
+    // The bank to leave carries version collections_before + 1.
+    uint32_t i = 0;
+    for (int collections = 0; collections < collections_before; i++) {
+        uint8_t bank = context->active_bank;
+        assert(kvs->set(kvs, "counter", &i, sizeof(i), 0) == KVSTORE_SUCCESS);
+        collections += bank != context->active_bank;
+    }
+    // The next GC as older code ran it: the version restarted, the old bank kept.
+    uint8_t stale = context->active_bank;
+    bd_size_t stale_address = context->bank_params[stale].address;
+    do {
+        device->read(device, unit, stale_address, device->erase_size);
+        context->bank_version = restart_version;
+        i++;
+        assert(kvs->set(kvs, "counter", &i, sizeof(i), 0) == KVSTORE_SUCCESS);
+    } while (context->active_bank == stale);
+    device->erase(device, stale_address, device->erase_size);
+    device->program(device, unit, stale_address, device->erase_size);
+    free(unit);
+
+    kvs = reboot(kvs, &view);
+    context = kvs->context;
+    assert(context->active_bank != stale);
+    assert_value(kvs, "counter", &i, sizeof(i));
+    assert_value(kvs, "constant", constant, sizeof(constant));
+
+    // Later boots agree.
+    kvs = reboot(kvs, &view);
+    context = kvs->context;
+    assert(context->active_bank != stale);
+    assert_value(kvs, "counter", &i, sizeof(i));
+    kvs_logkvs_free(kvs);
+    printf(COLOR_GREEN("ok\n"));
+}
+
 void test_kvstore_logkvs(void) {
 #if PICO_ON_DEVICE
     printf("Log Key-Value Store, Flash memory:\n");
@@ -209,5 +328,16 @@ void test_kvstore_logkvs(void) {
 
     cleanup(device);
     kvs_logkvs_free(kvs);
+    blockdevice_test_free(device);
+
+    device = blockdevice_test_create();
+    test_reboot_after_every_set(device);
+    // Restarted at 0 the bank moved to gets version 1: lower than the stale
+    // bank's 2 or 3. Restarted one below the stale version it gets the same.
+    for (int collections = 1; collections <= 2; collections++) {
+        test_stale_bank_from_older_code(device, collections, 0);
+        test_stale_bank_from_older_code(device, collections, collections);
+    }
+    cleanup(device);
     blockdevice_test_free(device);
 }
