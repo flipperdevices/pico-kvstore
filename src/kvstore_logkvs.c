@@ -485,7 +485,7 @@ static int garbage_collection(kvs_t *kvs) {
         return ret;
     }
     // Invalidate the bank GC moved from, so a boot cannot take it. If this
-    // fails or stops halfway, the boot tells the banks apart by their versions.
+    // fails or stops halfway, the boot tells the banks apart by revision and version.
     reset_bank(kvs, 1 - context->active_bank);
     return KVSTORE_SUCCESS;
 }
@@ -1101,9 +1101,11 @@ kvs_t *kvs_logkvs_create(blockdevice_t *bd) {
          * bank it moved to never has the longer log; equal logs fall back to
          * versions.
          */
-        bool versions_trusted = bank_revision[0] && bank_revision[1];
         uint32_t end[KVSTORE_NUM_BANK] = {log_end(kvs, 0), log_end(kvs, 1)};
-        if (!versions_trusted && end[0] != end[1]) {
+        if (!bank_revision[0] != !bank_revision[1]) {
+            // Only a GC of this code writes a revision next to an older one
+            context->active_bank = bank_revision[1] ? 1 : 0;
+        } else if (!bank_revision[0] && !bank_revision[1] && end[0] != end[1]) {
             context->active_bank = end[0] < end[1] ? 0 : 1;
         } else {
             context->active_bank = (int16_t)(bank_version[1] - bank_version[0]) > 0 ? 1 : 0;
@@ -1119,7 +1121,14 @@ kvs_t *kvs_logkvs_create(blockdevice_t *bd) {
         goto fail;
     }
     if (both_valid) {
-        reset_bank(kvs, 1 - context->active_bank);
+        if (bank_revision[context->active_bank]) {
+            reset_bank(kvs, 1 - context->active_bank);
+        } else {
+            // A torn invalidation of the other bank would leave two banks of
+            // older code to tell apart again. A GC moves to that bank, writes
+            // this revision and only then invalidates the chosen one.
+            garbage_collection(kvs);
+        }
     }
 
 end:
