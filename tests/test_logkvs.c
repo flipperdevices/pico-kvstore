@@ -253,16 +253,19 @@ static void test_reboot_after_every_set(blockdevice_t *device) {
     printf(COLOR_GREEN("ok\n"));
 }
 
-// Revision in the master record of the active bank: after the record header
-// and the key comes the version, then the revision.
-static uint16_t master_revision(blockdevice_t *device, kvs_t *kvs) {
+// The other bank is invalidated by zeroing its master record, not by an
+// erase: the records after it are still there.
+static bool zeroed_not_erased(blockdevice_t *device, kvs_t *kvs) {
     kvs_logkvs_context_t *context = kvs->context;
-    uint16_t data[2];
-    device->read(device, data,
-                 context->bank_params[context->active_bank].address +
-                     context->master_record_size - sizeof(data),
-                 sizeof(data));
-    return data[1];
+    uint8_t head[64];
+    device->read(device, head, context->bank_params[1 - context->active_bank].address,
+                 sizeof(head));
+    for (uint32_t k = 0; k < context->master_record_size; k++) {
+        if (head[k] != 0) {
+            return false;
+        }
+    }
+    return head[context->master_record_size] != 0xFF;
 }
 
 /*
@@ -308,9 +311,7 @@ static void test_stale_bank_from_older_code(blockdevice_t *device, int collectio
     kvs = reboot(kvs, &view);
     assert_value(kvs, "counter", &i, sizeof(i));
     assert_value(kvs, "constant", constant, sizeof(constant));
-    // The active bank carries this revision, so a torn invalidation of the
-    // other one cannot leave two banks of older code.
-    assert(master_revision(device, kvs) == 1);
+    assert(zeroed_not_erased(device, kvs));
 
     // Later boots agree.
     kvs = reboot(kvs, &view);
@@ -401,6 +402,34 @@ static void test_torn_first_gc(blockdevice_t *device) {
     printf(COLOR_GREEN("ok\n"));
 }
 
+/*
+ * Power lost between the two page programs of a header that crosses a page:
+ * the first 17 bytes are written, the data size keeps its 0xFF upper bytes.
+ */
+static void test_torn_header(blockdevice_t *device) {
+    test_printf("header torn across a page");
+    setup(device);
+    blockdevice_t view = *device;
+    view.deinit = keep_device;
+
+    kvs_t *kvs = reboot(NULL, &view);
+    kvs_logkvs_context_t *context = kvs->context;
+    uint32_t i = 0;
+    for (; i < 10; i++) {
+        assert(kvs->set(kvs, "counter", &i, sizeof(i), 0) == KVSTORE_SUCCESS);
+    }
+    i--;
+    bd_size_t end = context->bank_params[context->active_bank].address + context->free_space_offset;
+    kvs_logkvs_free(kvs);
+    const uint32_t header[] = {0x4C534B56, 24, 0, 4, 0xFFFFFF04};
+    device->program(device, header, end, 17);
+
+    kvs = reboot(NULL, &view);
+    assert_value(kvs, "counter", &i, sizeof(i));
+    kvs_logkvs_free(kvs);
+    printf(COLOR_GREEN("ok\n"));
+}
+
 void test_kvstore_logkvs(void) {
 #if PICO_ON_DEVICE
     printf("Log Key-Value Store, Flash memory:\n");
@@ -428,6 +457,7 @@ void test_kvstore_logkvs(void) {
     test_reboot_after_every_set(device);
     test_torn_invalidation(device);
     test_torn_first_gc(device);
+    test_torn_header(device);
     // Restarted at 0 the bank moved to gets version 1: lower than the stale
     // bank's 2 or 3. Restarted one below the stale version it gets the same.
     for (int collections = 1; collections <= 2; collections++) {

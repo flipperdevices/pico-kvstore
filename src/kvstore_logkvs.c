@@ -227,6 +227,26 @@ static int reset_bank(kvs_t *kvs, uint8_t bank) {
     return ret;
 }
 
+/*
+ * Zeroes the master record of a bank. Unlike an erase, a program stopped
+ * halfway leaves the record either intact or broken, never a valid master
+ * with the records after it gone.
+ */
+static int invalidate_bank(kvs_t *kvs, uint8_t bank) {
+    kvs_logkvs_context_t *context = kvs->context;
+    static const uint8_t zeros[32] = {0};
+    uint32_t address = context->bank_params[bank].address + context->master_record_offset;
+    for (uint32_t done = 0; done < context->master_record_size;) {
+        uint32_t chunk = MIN(sizeof(zeros), context->master_record_size - done);
+        int ret = context->device->program(context->device, zeros, address + done, chunk);
+        if (ret) {
+            return ret;
+        }
+        done += chunk;
+    }
+    return context->device->sync(context->device);
+}
+
 static int read_record(kvs_t *kvs, uint8_t bank, uint32_t offset, const char *key, void *data_buf,
                        uint32_t data_buf_size, uint32_t *actual_data_size, size_t data_offset,
                        bool copy_key, bool copy_data, bool check_expected_key, bool calc_hash,
@@ -274,7 +294,8 @@ static int read_record(kvs_t *kvs, uint8_t bank, uint32_t offset, const char *ke
      * It has a problem that it considers a normal record that is just on the
      * edge of the boundary to be an error.
      */
-    if (offset + total_size > context->size) {
+    // Written so that a torn header with a huge data size cannot wrap it
+    if (offset > context->size || total_size > context->size - offset) {
         return KVSTORE_ERROR_INVALID_DATA_DETECTED;
     }
     if (data_offset > data_size) {
@@ -485,8 +506,8 @@ static int garbage_collection(kvs_t *kvs) {
         return ret;
     }
     // Invalidate the bank GC moved from, so a boot cannot take it. If this
-    // fails or stops halfway, the boot tells the banks apart by revision and version.
-    reset_bank(kvs, 1 - context->active_bank);
+    // fails, the boot tells the banks apart by revision and version.
+    invalidate_bank(kvs, 1 - context->active_bank);
     return KVSTORE_SUCCESS;
 }
 
@@ -1121,14 +1142,7 @@ kvs_t *kvs_logkvs_create(blockdevice_t *bd) {
         goto fail;
     }
     if (both_valid) {
-        if (bank_revision[context->active_bank]) {
-            reset_bank(kvs, 1 - context->active_bank);
-        } else {
-            // A torn invalidation of the other bank would leave two banks of
-            // older code to tell apart again. A GC moves to that bank, writes
-            // this revision and only then invalidates the chosen one.
-            garbage_collection(kvs);
-        }
+        invalidate_bank(kvs, 1 - context->active_bank);
     }
 
 end:
