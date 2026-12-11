@@ -1003,7 +1003,7 @@ kvs_t *kvs_logkvs_create(blockdevice_t *bd) {
         free(kvs);
         return NULL;
     }
-    context->key_buf = calloc(1, MAX_KEY_SIZE);
+    context->key_buf = calloc(1, MAX_KEY_SIZE + 1);  // read_record ends the key with a NUL
     if (context->key_buf == NULL) {
         fprintf(stderr, "kvs_create: Out of memory\n");
         free(context->work_buf);
