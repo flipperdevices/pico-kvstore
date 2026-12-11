@@ -240,6 +240,10 @@ static int read_record(kvs_t *kvs, uint8_t bank, uint32_t offset, const char *ke
 
     ret = KVSTORE_SUCCESS;
     *next_offset = offset;
+    // A log that fills its bank to less than a header from the end ends there.
+    if (offset + sizeof(header) > context->size) {
+        return KVSTORE_ERROR_INVALID_DATA_DETECTED;
+    }
     ret = read_bank(kvs, bank, offset, sizeof(header), &header);
     if (ret) {
         return ret;
