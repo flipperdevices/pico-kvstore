@@ -321,8 +321,9 @@ static void test_stale_bank_from_older_code(blockdevice_t *device, int collectio
 }
 
 /*
- * Power lost while GC erased the bank it moved from: its master record is
- * intact, the records after it are not, so its log looks the shorter one.
+ * Power lost before GC zeroed the master record of the bank it moved from.
+ * Both banks are valid and of this revision, and the stale one has the shorter
+ * log: the version must decide.
  */
 static void test_torn_invalidation(blockdevice_t *device) {
     test_printf("GC invalidation torn by a power loss");
