@@ -335,6 +335,66 @@ static void test_bank_size(blockdevice_t *device) {
     printf(COLOR_GREEN("ok\n"));
 }
 
+static bd_size_t legacy_device_size;
+
+static bd_size_t legacy_size(blockdevice_t *device) {
+    (void)device;
+    return legacy_device_size;
+}
+
+/*
+ * Older code doubled the banks while they fit in half the device: on the odd
+ * device of test_bank_size bank 1 started at a quarter of the test device. A
+ * device of half the test device gets that layout from the current code.
+ */
+static void test_legacy_layout(blockdevice_t *device, bool bank1_used) {
+    test_printf(bank1_used ? "older layout with bank 1 used starts empty"
+                           : "older layout with bank 0 only is kept");
+    setup(device);
+    legacy_device_size = device->size(device) / 2;
+    blockdevice_t legacy = *device;
+    legacy.deinit = keep_device;
+    legacy.size = legacy_size;
+    odd_device_size = device->size(device) - 3 * device->erase_size;
+    blockdevice_t view = *device;
+    view.deinit = keep_device;
+    view.size = odd_size;
+
+    kvs_t *kvs = reboot(NULL, &legacy);
+    kvs_logkvs_context_t *context = kvs->context;
+    size_t unit = device->erase_size;
+    uint8_t *bank0_head = malloc(unit);
+    uint32_t i = 0;
+    do {
+        i++;
+        assert(kvs->set(kvs, "counter", &i, sizeof(i), 0) == KVSTORE_SUCCESS);
+        if (context->active_bank == 0 && context->free_space_offset < 2 * unit) {
+            device->read(device, bank0_head, 0, unit);
+        }
+    } while (bank1_used ? context->active_bank == 0 : i < 100);
+    if (bank1_used) {
+        // Older code left bank 0 valid after GC
+        device->erase(device, 0, unit);
+        device->program(device, bank0_head, 0, unit);
+    }
+    free(bank0_head);
+
+    kvs = reboot(kvs, &view);
+    context = kvs->context;
+    assert(context->bank_params[1].address != legacy_device_size / 2);
+    if (bank1_used) {
+        uint32_t value;
+        assert(kvs->get(kvs, "counter", &value, sizeof(value), NULL, 0) ==
+               KVSTORE_ERROR_ITEM_NOT_FOUND);
+        // Written after the wipe, kept by the next boot
+        assert(kvs->set(kvs, "counter", &i, sizeof(i), 0) == KVSTORE_SUCCESS);
+        kvs = reboot(kvs, &view);
+    }
+    assert_value(kvs, "counter", &i, sizeof(i));
+    kvs_logkvs_free(kvs);
+    printf(COLOR_GREEN("ok\n"));
+}
+
 void test_kvstore_logkvs(void) {
 #if PICO_ON_DEVICE
     printf("Log Key-Value Store, Flash memory:\n");
@@ -360,6 +420,8 @@ void test_kvstore_logkvs(void) {
 
     device = blockdevice_test_create();
     test_bank_size(device);
+    test_legacy_layout(device, false);
+    test_legacy_layout(device, true);
     test_reboot_after_every_set(device);
     // Restarted at 0 the bank moved to gets version 1: lower than the stale
     // bank's 2 or 3. Restarted one below the stale version it gets the same.

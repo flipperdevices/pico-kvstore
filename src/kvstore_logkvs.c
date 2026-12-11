@@ -81,7 +81,6 @@ static void update_bank_params(kvs_t *kvs) {
     bd_size_t bd_size = MIN(context->device->size(context->device), 0x80000000L);
 
     memset(context->bank_params, 0, sizeof(context->bank_params));
-    // Half the device each, in whole erase units
     bd_size_t erase_size = context->device->erase_size;
     size_t bank0_size = bd_size / 2 / erase_size * erase_size;
     size_t bank1_size = bank0_size;
@@ -90,6 +89,18 @@ static void update_bank_params(kvs_t *kvs) {
     context->bank_params[0].size = bank0_size;
     context->bank_params[1].address = bank0_size;
     context->bank_params[1].size = bank1_size;
+}
+
+// Where bank 1 started before the banks took half the device: older code
+// doubled the bank size while it fit in half.
+static uint32_t legacy_bank1_address(kvs_t *kvs) {
+    kvs_logkvs_context_t *context = kvs->context;
+    bd_size_t half = MIN(context->device->size(context->device), 0x80000000L) / 2;
+    bd_size_t size = context->device->erase_size;
+    while (size * 2 <= half) {
+        size *= 2;
+    }
+    return size;
 }
 
 static int increment_max_keys(kvs_t *kvs, void **ram_index) {
@@ -1022,6 +1033,24 @@ kvs_t *kvs_logkvs_create(blockdevice_t *bd) {
     context->master_record_size = record_size(kvs, master_rec_key, sizeof(master_record_data_t));
 
     update_bank_params(kvs);
+
+    /*
+     * Data from the older layout, with bank 1 started inside today's bank 0.
+     * Its bank 0 may hold a stale log that would read as current: invalidate
+     * both master records, so the store starts empty.
+     */
+    uint32_t legacy_bank1 = legacy_bank1_address(kvs);
+    if (legacy_bank1 != context->bank_params[1].address) {
+        context->size = context->bank_params[0].size;
+        ret = read_record(kvs, 0, legacy_bank1, master_rec_key, &master_rec, sizeof(master_rec),
+                          &actual_data_size, 0, false, true, true, false, &hash, &flags,
+                          &next_offset);
+        if (ret == KVSTORE_SUCCESS) {
+            erase_bank(kvs, 0, legacy_bank1, context->device->erase_size);
+            erase_bank(kvs, 0, 0, context->device->erase_size);
+        }
+    }
+
     bank_state_t bank_state[KVSTORE_NUM_BANK];
     uint16_t bank_version[KVSTORE_NUM_BANK] = {0};
 
@@ -1071,8 +1100,8 @@ kvs_t *kvs_logkvs_create(blockdevice_t *bd) {
          * GC stopped before it invalidated the bank it moved from, or older
          * code, which never invalidated it, ran GC. That code also restarted
          * the version at every boot, so the versions cannot tell the banks
-         * apart. GC moves away from a bank only when it is full and leaves the
-         * other with the live records alone, so the shorter log is the newer.
+         * apart. GC copies only the live records of a bank, so the bank it
+         * moved to never has the longer log; equal logs fall back to versions.
          */
         uint32_t end[KVSTORE_NUM_BANK] = {log_end(kvs, 0), log_end(kvs, 1)};
         if (end[0] != end[1]) {
