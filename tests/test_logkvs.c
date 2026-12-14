@@ -17,7 +17,7 @@ static const char *key2_value3 = "Val1 value of key 2            ";
 static const char *key3        = "This_is_the_name_of_key3";
 static const char *key3_value1 = "Data value of key 3 is the following";
 
-static const uint32_t magic = 0x4C534B32;
+static const uint32_t magic = 0x4C534B33;
 
 static void setup(blockdevice_t *device) {
     size_t length = device->size(device);
@@ -344,6 +344,34 @@ static void test_torn_header(blockdevice_t *device) {
     printf(COLOR_GREEN("ok\n"));
 }
 
+static bd_size_t odd_device_size;
+
+static bd_size_t odd_size(blockdevice_t *device) {
+    (void)device;
+    return odd_device_size;
+}
+
+static void test_bank_size(blockdevice_t *device) {
+    test_printf("banks take half of a device of any size");
+    setup(device);
+    // Not a power of two in erase units, unlike the test device
+    bd_size_t erase_size = device->erase_size;
+    odd_device_size = device->size(device) - 3 * erase_size;
+    blockdevice_t view = *device;
+    view.deinit = keep_device;
+    view.size = odd_size;
+
+    kvs_t *kvs = kvs_logkvs_create(&view);
+    assert(kvs != NULL);
+    kvs_logkvs_context_t *context = kvs->context;
+    bd_size_t half = odd_device_size / 2 / erase_size * erase_size;
+    assert(context->bank_params[0].size == half);
+    assert(context->bank_params[1].address == half);
+    assert(context->bank_params[1].size == half);
+    kvs_logkvs_free(kvs);
+    printf(COLOR_GREEN("ok\n"));
+}
+
 // Programs one record in the format of older code, which had another magic.
 static bd_size_t program_older_record(blockdevice_t *device, bd_size_t offset, const char *key,
                                       const void *data, uint32_t data_size) {
@@ -418,6 +446,7 @@ void test_kvstore_logkvs(void) {
     blockdevice_test_free(device);
 
     device = blockdevice_test_create();
+    test_bank_size(device);
     test_reboot_after_every_set(device);
     test_torn_invalidation(device);
     test_torn_header(device);

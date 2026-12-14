@@ -13,8 +13,8 @@
 #include "blockdevice_stage.h"
 #include "crc32_ansi.h"
 
-// Not the magic of older code: its banks cannot be ordered by version, so they are not read.
-static const uint32_t kvstore_magic = 0x4C534B32;
+// Changes with the record format or the bank layout, so data of older code is not read.
+static const uint32_t kvstore_magic = 0x4C534B33;
 static const char *master_rec_key = "LSKV";
 
 static const uint32_t DELETE_FLAG = (1UL << 31);
@@ -69,7 +69,6 @@ static uint32_t calc_crc(uint32_t init_crc, uint32_t size, const void *data_buf)
     return crc;
 }
 
-#define ROUND_UP(x, y) (((x) + (y - 1)) & ~(y - 1))
 #ifndef MIN
 #define MIN(a, b) ((a < b) ? a : b)
 #endif
@@ -84,30 +83,10 @@ static void update_bank_params(kvs_t *kvs) {
     bd_size_t bd_size = MIN(context->device->size(context->device), 0x80000000L);
 
     memset(context->bank_params, 0, sizeof(context->bank_params));
-    size_t bank0_size = 0;
-    size_t bank1_size = 0;
-
-    while (true) {
-        bd_size_t erase_unit_size = ROUND_UP(bank0_size, context->device->erase_size);
-        if (erase_unit_size == 0)
-            erase_unit_size = context->device->erase_size;
-        if (bank0_size + erase_unit_size <= (bd_size / 2)) {
-            bank0_size += erase_unit_size;
-        } else {
-            break;
-        }
-    }
-
-    while (true) {
-        bd_size_t erase_unit_size = ROUND_UP(bank0_size + bank1_size, context->device->erase_size);
-        if (erase_unit_size == 0)
-            erase_unit_size = context->device->erase_size;
-        if (bank1_size + erase_unit_size <= (bd_size / 2)) {
-            bank1_size += erase_unit_size;
-        } else {
-            break;
-        }
-    }
+    // Half the device each, in whole erase units
+    bd_size_t erase_size = context->device->erase_size;
+    size_t bank0_size = bd_size / 2 / erase_size * erase_size;
+    size_t bank1_size = bank0_size;
 
     context->bank_params[0].address = 0;
     context->bank_params[0].size = bank0_size;
