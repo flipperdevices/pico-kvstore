@@ -15,6 +15,8 @@
 
 // Changes with the record format or the bank layout, so data of older code is not read.
 static const uint32_t kvstore_magic = 0x4C534B33;
+// Record magic of the code before the half-device bank layout.
+static const uint32_t legacy_magic = 0x4C534B56;
 static const char *master_rec_key = "LSKV";
 
 static const uint32_t DELETE_FLAG = (1UL << 31);
@@ -50,6 +52,8 @@ static const size_t MIN_WORK_BUF_SIZE = 64;
 
 static int set_record(kvs_t *kvs, const char *key, const void *buffer, size_t size,
                       uint32_t flags);
+static int garbage_collection(kvs_t *kvs);
+static int build_ram_index(kvs_t *kvs);
 
 static inline uint32_t align_up(uint32_t val, uint32_t size) {
     return (((val - 1) / size) + 1) * size;
@@ -92,6 +96,23 @@ static void update_bank_params(kvs_t *kvs) {
     context->bank_params[0].size = bank0_size;
     context->bank_params[1].address = bank0_size;
     context->bank_params[1].size = bank1_size;
+}
+
+// The previous bank layout used the largest power of two that fits in half the device.
+static size_t legacy_bank_size(kvs_t *kvs) {
+    kvs_logkvs_context_t *context = kvs->context;
+
+    size_t erase_size = context->device->erase_size;
+    if (erase_size == 0)
+        return 0;
+    bd_size_t half = MIN(context->device->size(context->device), 0x80000000L) / 2;
+    if (erase_size > half)
+        return 0;
+    size_t bank_size = erase_size;
+    while (bank_size <= half / 2) {
+        bank_size *= 2;
+    }
+    return bank_size;
 }
 
 static int increment_max_keys(kvs_t *kvs, void **ram_index) {
@@ -249,7 +270,8 @@ static int read_record(kvs_t *kvs, uint8_t bank, uint32_t offset, const char *ke
     if (ret) {
         return ret;
     }
-    if (header.magic != kvstore_magic) {
+    uint32_t expected_magic = context->legacy_format ? legacy_magic : kvstore_magic;
+    if (header.magic != expected_magic) {
         return KVSTORE_ERROR_INVALID_DATA_DETECTED;
     }
 
@@ -261,6 +283,10 @@ static int read_record(kvs_t *kvs, uint8_t bank, uint32_t offset, const char *ke
     if ((!key_size) || (key_size > MAX_KEY_SIZE)) {
         return KVSTORE_ERROR_INVALID_DATA_DETECTED;
     }
+    if (check_expected_key && (key == NULL || key_size != strlen(key))) {
+        return KVSTORE_ERROR_ITEM_NOT_FOUND;
+    }
+    uint32_t expected_key_size = key_size;
 
     total_size = key_size + data_size;
 
@@ -298,16 +324,16 @@ static int read_record(kvs_t *kvs, uint8_t bank, uint32_t offset, const char *ke
     }
 
     user_key_ptr = (char *)key;
+    uint32_t key_pos = 0;
     *hash = CRC32_ANSI_INIT;
 
     while (total_size) {
         uint8_t *dest_buf;
         uint32_t chunk_size;
         if (key_size) {
-            if (copy_key) {
-                dest_buf = (uint8_t *)user_key_ptr;
+            if (copy_key && !check_expected_key) {
+                dest_buf = (uint8_t *)(user_key_ptr + key_pos);
                 chunk_size = key_size;
-                user_key_ptr[key_size] = '\0';
             } else {
                 dest_buf = context->work_buf;
                 chunk_size = MIN(key_size, context->work_buf_size);
@@ -335,8 +361,12 @@ static int read_record(kvs_t *kvs, uint8_t bank, uint32_t offset, const char *ke
 
         if (key_size) {
             if (check_expected_key) {
-                if (memcmp(user_key_ptr, dest_buf, chunk_size)) {
+                if (memcmp(key + key_pos, dest_buf, chunk_size)) {
                     ret = KVSTORE_ERROR_ITEM_NOT_FOUND;
+                    goto end;
+                }
+                if (copy_key) {
+                    memcpy(user_key_ptr + key_pos, dest_buf, chunk_size);
                 }
             }
 
@@ -344,9 +374,12 @@ static int read_record(kvs_t *kvs, uint8_t bank, uint32_t offset, const char *ke
                 *hash = calc_crc(*hash, chunk_size, dest_buf);
             }
 
-            user_key_ptr += chunk_size;
+            key_pos += chunk_size;
             key_size -= chunk_size;
             if (!key_size) {
+                if (copy_key) {
+                    user_key_ptr[expected_key_size] = '\0';
+                }
                 offset += data_offset;
             }
         } else {
@@ -366,6 +399,36 @@ static int read_record(kvs_t *kvs, uint8_t bank, uint32_t offset, const char *ke
 
 end:
     return ret;
+}
+
+static int read_master_record(kvs_t *kvs, uint32_t address, size_t bank_size, uint32_t magic,
+                              master_record_data_t *master_rec) {
+    kvs_logkvs_context_t *context = kvs->context;
+    kvs_bank_params_t saved_bank = context->bank_params[0];
+    size_t saved_size = context->size;
+    uint8_t saved_legacy_format = context->legacy_format;
+    uint32_t actual_data_size = 0;
+    uint32_t flags = 0;
+    uint32_t hash = 0;
+    uint32_t next_offset = 0;
+
+    context->bank_params[0].address = address;
+    context->bank_params[0].size = bank_size;
+    context->size = bank_size;
+    context->legacy_format = (magic == legacy_magic);
+
+    int ret = read_record(kvs, 0, context->master_record_offset, master_rec_key, master_rec,
+                          sizeof(*master_rec), &actual_data_size, 0, false, true, true, false, &hash,
+                          &flags, &next_offset);
+
+    context->bank_params[0] = saved_bank;
+    context->size = saved_size;
+    context->legacy_format = saved_legacy_format;
+
+    if ((ret != KVSTORE_SUCCESS) || (actual_data_size != sizeof(*master_rec))) {
+        return KVSTORE_ERROR_INVALID_DATA_DETECTED;
+    }
+    return KVSTORE_SUCCESS;
 }
 
 static int find_record(kvs_t *kvs, uint8_t bank, const char *key, uint32_t *offset,
@@ -404,20 +467,47 @@ static int copy_record(kvs_t *kvs, uint8_t from_bank, uint32_t from_offset, uint
     kvs_logkvs_context_t *context = kvs->context;
     int ret;
     record_header_t header;
+    uint32_t payload_size;
     uint32_t total_size;
     uint32_t chunk_size;
+    uint32_t expected_magic = context->legacy_format ? legacy_magic : kvstore_magic;
 
     ret = read_bank(kvs, from_bank, from_offset, sizeof(header), &header);
     if (ret)
         return ret;
+    if (header.magic != expected_magic)
+        return KVSTORE_ERROR_INVALID_DATA_DETECTED;
 
+    payload_size = header.key_size + header.data_size;
+    if (payload_size < header.key_size)
+        return KVSTORE_ERROR_INVALID_DATA_DETECTED;
     total_size = align_up(sizeof(record_header_t), context->device->program_size) +
-                 align_up(header.key_size + header.data_size, context->device->program_size);
-    if (to_offset + total_size > context->size)
+                 align_up(payload_size, context->device->program_size);
+    if ((from_offset > context->size) || (total_size > context->size - from_offset) ||
+        (to_offset > context->size) || (total_size > context->size - to_offset))
         return KVSTORE_ERROR_MEDIA_FULL;
     ret = check_erase_before_write(kvs, 1 - from_bank, to_offset, total_size, false);
     if (ret)
         return ret;
+
+    if (header.magic != kvstore_magic) {
+        header.magic = kvstore_magic;
+        uint32_t crc = calc_crc(CRC32_ANSI_INIT, sizeof(record_header_t) - sizeof(header.crc),
+                                &header);
+        uint32_t remaining = payload_size;
+        uint32_t src_offset =
+            from_offset + align_up(sizeof(record_header_t), context->device->program_size);
+        while (remaining) {
+            uint32_t read_size = MIN(remaining, context->work_buf_size);
+            ret = read_bank(kvs, from_bank, src_offset, read_size, context->work_buf);
+            if (ret)
+                return ret;
+            crc = calc_crc(crc, read_size, context->work_buf);
+            src_offset += read_size;
+            remaining -= read_size;
+        }
+        header.crc = crc;
+    }
 
     chunk_size = align_up(sizeof(record_header_t), context->device->program_size);
     memset(context->work_buf, 0, chunk_size);
@@ -525,6 +615,10 @@ static int build_ram_index(kvs_t *kvs) {
 
         uint32_t save_offset = offset;
         offset = next_offset;
+        if ((save_offset == context->master_record_offset) ||
+            (strcmp(context->key_buf, master_rec_key) == 0)) {
+            continue;
+        }
         if (ret == KVSTORE_ERROR_ITEM_NOT_FOUND) {
             ret = KVSTORE_SUCCESS;
             if (flags & DELETE_FLAG)
@@ -548,6 +642,58 @@ static int build_ram_index(kvs_t *kvs) {
 end:
     context->free_space_offset = next_offset;
     return ret;
+}
+
+static void cleanup_legacy_layout(kvs_t *kvs, size_t legacy_size) {
+    kvs_logkvs_context_t *context = kvs->context;
+    master_record_data_t old_master;
+    uint32_t erase_size = context->device->erase_size;
+
+    if ((read_master_record(kvs, 0, legacy_size, legacy_magic, &old_master) == KVSTORE_SUCCESS) &&
+        (old_master.kvstore_revision == 0)) {
+        context->device->erase(context->device, 0, erase_size);
+    }
+    if ((read_master_record(kvs, legacy_size, legacy_size, legacy_magic, &old_master) ==
+         KVSTORE_SUCCESS) &&
+        (old_master.kvstore_revision == 0)) {
+        context->device->erase(context->device, legacy_size, erase_size);
+    }
+    (void)context->device->sync(context->device);
+}
+
+static int migrate_legacy_layout(kvs_t *kvs, size_t legacy_size, uint8_t source,
+                                 uint16_t version) {
+    kvs_logkvs_context_t *context = kvs->context;
+    kvs_bank_params_t new_params[KVSTORE_NUM_BANK];
+    for (uint8_t bank = 0; bank < KVSTORE_NUM_BANK; bank++) {
+        new_params[bank] = context->bank_params[bank];
+    }
+
+    context->bank_params[source].address = source * legacy_size;
+    context->bank_params[source].size = legacy_size;
+    context->bank_params[1 - source] = new_params[1 - source];
+    context->size = legacy_size;
+    context->active_bank = source;
+    context->bank_version = version;
+    context->legacy_format = 1;
+    context->free_space_offset = legacy_size;
+
+    int ret = build_ram_index(kvs);
+    if ((ret != KVSTORE_SUCCESS) && (ret != KVSTORE_ERROR_INVALID_DATA_DETECTED)) {
+        return ret;
+    }
+    ret = garbage_collection(kvs);
+    if (ret != KVSTORE_SUCCESS) {
+        return ret;
+    }
+
+    for (uint8_t bank = 0; bank < KVSTORE_NUM_BANK; bank++) {
+        context->bank_params[bank] = new_params[bank];
+    }
+    context->size = context->bank_params[0].size;
+    context->legacy_format = 0;
+    cleanup_legacy_layout(kvs, legacy_size);
+    return KVSTORE_SUCCESS;
 }
 
 static void update_all_iterators(kvs_t *kvs, bool added, uint32_t ram_index_ind) {
@@ -862,7 +1008,7 @@ static int _get(kvs_t *kvs, const char *key, void *buffer, size_t buffer_size, s
         goto end;
 
     ret = read_record(kvs, context->active_bank, bd_offset, key, buffer, buffer_size,
-                      &actual_data_size, offset, false, true, false, false, &hash, &flags,
+                      &actual_data_size, offset, false, true, true, false, &hash, &flags,
                       &next_bd_offset);
     if (actual_size)
         *actual_size = actual_data_size;
@@ -890,7 +1036,7 @@ static int _get_info(struct kvstore *kvs, const char *key, kvs_info_t *info) {
         goto end;
 
     ret = read_record(kvs, context->active_bank, bd_offset, key, 0, (uint32_t)-1, &actual_data_size,
-                      0, false, false, false, false, &hash, &flags, &next_bd_offset);
+                      0, false, false, true, false, &hash, &flags, &next_bd_offset);
     if (ret)
         goto end;
 
@@ -975,12 +1121,8 @@ static int _find_close(kvs_t *kvs, kvs_find_t *find_ctx) {
 }
 
 kvs_t *kvs_logkvs_create(blockdevice_t *bd) {
-    uint32_t actual_data_size;
     int ret = KVSTORE_SUCCESS;
-    uint32_t flags;
-    uint32_t hash;
-    master_record_data_t master_rec;
-    uint32_t next_offset;
+    master_record_data_t master_rec[KVSTORE_NUM_BANK];
 
     kvs_t *kvs = calloc(1, sizeof(kvs_t));
     if (kvs == NULL) {
@@ -1048,40 +1190,50 @@ kvs_t *kvs_logkvs_create(blockdevice_t *bd) {
     context->master_record_size = record_size(kvs, master_rec_key, sizeof(master_record_data_t));
 
     update_bank_params(kvs);
-    bank_state_t bank_state[KVSTORE_NUM_BANK];
-    uint16_t bank_version[KVSTORE_NUM_BANK] = {0};
+    size_t bank_size = context->bank_params[0].size;
+    size_t legacy_size = legacy_bank_size(kvs);
 
-    size_t _size = (size_t)-1;
+    bool bank_valid[KVSTORE_NUM_BANK] = {false, false};
+    uint16_t bank_version[KVSTORE_NUM_BANK] = {0, 0};
     for (uint8_t bank = 0; bank < KVSTORE_NUM_BANK; bank++) {
-        bank_state[bank] = KVSTORE_BANK_STATE_NONE;
-
-        context->size = MIN(_size, context->bank_params[bank].size);
-
-        ret = read_record(kvs, bank, context->master_record_offset, master_rec_key, &master_rec,
-                          sizeof(master_rec), &actual_data_size, 0, false, true, true, false, &hash,
-                          &flags, &next_offset);
-        if ((ret != KVSTORE_SUCCESS) && (ret != KVSTORE_ERROR_INVALID_DATA_DETECTED)) {
-            printf("KVSTORE: Unable to read record at init\n");
+        if (read_master_record(kvs, context->bank_params[bank].address, bank_size, kvstore_magic,
+                               &master_rec[bank]) == KVSTORE_SUCCESS) {
+            bank_valid[bank] = true;
+            bank_version[bank] = master_rec[bank].version;
         }
-
-        if (ret == KVSTORE_ERROR_INVALID_DATA_DETECTED) {
-            bank_state[bank] = KVSTORE_BANK_STATE_INVALID;
-            continue;
-        }
-
-        bank_state[bank] = KVSTORE_BANK_STATE_VALID;
-        bank_version[bank] = master_rec.version;
-
-        context->active_bank = bank;
-        context->bank_version = master_rec.version;
     }
-    if ((bank_state[0] == KVSTORE_BANK_STATE_INVALID) &&
-        (bank_state[1] == KVSTORE_BANK_STATE_INVALID)) {
+
+    if (!bank_valid[0] && !bank_valid[1]) {
+        master_record_data_t legacy_rec[KVSTORE_NUM_BANK];
+        bool legacy_valid[KVSTORE_NUM_BANK] = {false, false};
+        if (legacy_size > 0) {
+            for (uint8_t bank = 0; bank < KVSTORE_NUM_BANK; bank++) {
+                if ((read_master_record(kvs, bank * legacy_size, legacy_size, legacy_magic,
+                                        &legacy_rec[bank]) == KVSTORE_SUCCESS) &&
+                    (legacy_rec[bank].kvstore_revision == 0)) {
+                    legacy_valid[bank] = true;
+                }
+            }
+        }
+        if (legacy_valid[0] || legacy_valid[1]) {
+            uint8_t source = 0;
+            if (legacy_valid[0] && legacy_valid[1]) {
+                source = ((int16_t)(legacy_rec[1].version - legacy_rec[0].version) > 0) ? 1 : 0;
+            } else if (legacy_valid[1]) {
+                source = 1;
+            }
+            ret = migrate_legacy_layout(kvs, legacy_size, source, legacy_rec[source].version);
+            if (ret != KVSTORE_SUCCESS) {
+                goto fail;
+            }
+            kvs->is_initialized = true;
+            return kvs;
+        }
+
+        context->size = bank_size;
         reset_bank(kvs, 0);
         context->active_bank = 0;
         context->bank_version = 1;
-        bank_state[0] = KVSTORE_BANK_STATE_ERASED;
-
         ret = write_master_record(kvs, context->active_bank, context->bank_version,
                                   &context->free_space_offset);
         if (ret) {
@@ -1090,23 +1242,32 @@ kvs_t *kvs_logkvs_create(blockdevice_t *bd) {
         goto end;
     }
 
-    bool both_valid = (bank_state[0] == KVSTORE_BANK_STATE_VALID) &&
-                      (bank_state[1] == KVSTORE_BANK_STATE_VALID);
+    context->size = bank_size;
+    bool both_valid = bank_valid[0] && bank_valid[1];
     if (both_valid) {
         // GC stopped before it invalidated the bank it moved from: that bank is older.
-        context->active_bank = (int16_t)(bank_version[1] - bank_version[0]) > 0 ? 1 : 0;
+        context->active_bank = ((int16_t)(bank_version[1] - bank_version[0]) > 0) ? 1 : 0;
         // The next GC writes a version above both.
         context->bank_version =
-            (int16_t)(bank_version[1] - bank_version[0]) > 0 ? bank_version[1] : bank_version[0];
+            ((int16_t)(bank_version[1] - bank_version[0]) > 0) ? bank_version[1] : bank_version[0];
+    } else if (bank_valid[1]) {
+        context->active_bank = 1;
+        context->bank_version = bank_version[1];
+    } else {
+        context->active_bank = 0;
+        context->bank_version = bank_version[0];
     }
 
-    context->free_space_offset = _size;
+    context->free_space_offset = bank_size;
     ret = build_ram_index(kvs);
     if ((ret != KVSTORE_SUCCESS) && (ret != KVSTORE_ERROR_INVALID_DATA_DETECTED)) {
         goto fail;
     }
     if (both_valid) {
         invalidate_bank(kvs, 1 - context->active_bank);
+    }
+    if (legacy_size > 0) {
+        cleanup_legacy_layout(kvs, legacy_size);
     }
 
 end:
