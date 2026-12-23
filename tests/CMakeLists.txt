@@ -7,6 +7,7 @@ add_executable(unittest EXCLUDE_FROM_ALL
   test_securekvs.c
   test_global_kvs.c
   test_fault.c
+  test_stage.c
 )
 target_link_libraries(unittest PRIVATE
   pico_stdlib

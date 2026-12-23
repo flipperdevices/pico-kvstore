@@ -6,6 +6,7 @@
 extern void test_kvstore_logkvs(void);
 extern void test_kvstore_securekvs(void);
 extern void test_fault(void);
+extern void test_stage(void);
 #if PICO_ON_DEVICE
 
 #endif
@@ -40,6 +41,7 @@ int main(void) {
     test_kvstore_logkvs();
     test_kvstore_securekvs();
     test_fault();
+    test_stage();
 #if PICO_ON_DEVICE
 
 #endif

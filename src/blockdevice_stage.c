@@ -95,7 +95,7 @@ static int read(blockdevice_t *device, const void *buffer, bd_size_t addr, bd_si
         bool read_from_bd = true;
         if (config->write_cache_valid && addr < config->write_cache_addr) {
             chunk = MIN(length, config->write_cache_addr - addr);
-        } else if (config->write_cache_valid && (addr >= config->write_cache_valid) &&
+        } else if (config->write_cache_valid && (addr >= config->write_cache_addr) &&
                    (addr < config->write_cache_addr + config->bd->program_size)) {
             // One case we need to take our data from cache
             chunk = MIN(length, config->bd->program_size - addr % config->bd->program_size);
