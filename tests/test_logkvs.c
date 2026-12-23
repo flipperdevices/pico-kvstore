@@ -7,6 +7,10 @@
 #include "kvstore_logkvs.h"
 #include "pico/stdlib.h"
 #include "utils.h"
+#if !PICO_ON_DEVICE
+#include "blockdevice/heap.h"
+#include "blockdevice_fault.h"
+#endif
 
 static const char *key1        = "key1";
 static const char *key1_value1 = "value1";
@@ -395,11 +399,11 @@ static bd_size_t program_older_record(blockdevice_t *device, bd_size_t offset, c
 }
 
 /*
- * Banks of older code are not read: their age cannot be told, so the store
- * starts empty, and stays so after a reboot.
+ * Banks of older code are moved to the current layout, and stay readable
+ * after a reboot.
  */
-static void test_older_format_ignored(blockdevice_t *device) {
-    test_printf("older format ignored");
+static void test_older_format_migrated(blockdevice_t *device) {
+    test_printf("older format migrated");
     setup(device);
     blockdevice_t view = *device;
     view.deinit = keep_device;
@@ -410,10 +414,8 @@ static void test_older_format_ignored(blockdevice_t *device) {
     program_older_record(device, offset, "counter", &old, sizeof(old));
 
     kvs_t *kvs = reboot(NULL, &view);
-    uint32_t value = 0;
-    size_t size = 0;
-    assert(kvs->get(kvs, "counter", &value, sizeof(value), &size, 0) ==
-           KVSTORE_ERROR_ITEM_NOT_FOUND);
+    assert(kvs != NULL);
+    assert_value(kvs, "counter", &old, sizeof(old));
     const uint32_t i = 5;
     assert(kvs->set(kvs, "counter", &i, sizeof(i), 0) == KVSTORE_SUCCESS);
     kvs = reboot(kvs, &view);
@@ -421,6 +423,382 @@ static void test_older_format_ignored(blockdevice_t *device) {
     kvs_logkvs_free(kvs);
     printf(COLOR_GREEN("ok\n"));
 }
+
+#if !PICO_ON_DEVICE
+#define TEST_DEVICE_SIZE (1004 * 1024)
+#define TEST_ERASE_SIZE 4096
+#define LEGACY_BANK_SIZE (256 * 1024)
+#define NEW_BANK_SIZE (500 * 1024)
+
+static const uint32_t legacy_test_magic = 0x4C534B56;
+
+typedef struct {
+    uint16_t version;
+    uint16_t kvstore_revision;
+} test_master_record_t;
+
+typedef struct {
+    blockdevice_t *heap;
+    blockdevice_t view;
+} test_device_t;
+
+static void test_device_open(test_device_t *device, size_t size, size_t erase_size) {
+    device->heap = blockdevice_heap_create(size);
+    assert(device->heap != NULL);
+    device->view = *device->heap;
+    device->view.erase_size = erase_size;
+    device->view.deinit = keep_device;
+    int ret = device->view.erase(&device->view, 0, size);
+    assert(ret == 0);
+}
+
+static void test_device_close(test_device_t *device) {
+    blockdevice_heap_free(device->heap);
+}
+
+static uint32_t program_record(blockdevice_t *device, uint32_t address, const char *key,
+                               const void *value, size_t value_size, uint16_t revision,
+                               uint32_t flags) {
+    record_header_t header = {0};
+    header.magic = legacy_test_magic;
+    header.header_size = sizeof(record_header_t);
+    header.revision = revision;
+    header.flags = flags;
+    header.key_size = strlen(key);
+    header.data_size = value_size;
+    header.crc = crc32_ansi_update_block(CRC32_ANSI_INIT, &header,
+                                         sizeof(record_header_t) - sizeof(header.crc));
+    header.crc = crc32_ansi_update_block(header.crc, key, header.key_size);
+    if (value_size)
+        header.crc = crc32_ansi_update_block(header.crc, value, value_size);
+
+    size_t record_size = sizeof(record_header_t) + header.key_size + value_size;
+    uint8_t *buffer = malloc(record_size);
+    assert(buffer != NULL);
+    memcpy(buffer, &header, sizeof(record_header_t));
+    memcpy(buffer + sizeof(record_header_t), key, header.key_size);
+    if (value_size)
+        memcpy(buffer + sizeof(record_header_t) + header.key_size, value, value_size);
+    int ret = device->program(device, buffer, address, record_size);
+    free(buffer);
+    assert(ret == 0);
+    return address + record_size;
+}
+
+static uint32_t program_legacy_master(blockdevice_t *device, uint32_t address, uint16_t version) {
+    test_master_record_t master = {.version = version, .kvstore_revision = 0};
+    return program_record(device, address, "LSKV", &master, sizeof(master), 0, 0);
+}
+
+static uint32_t program_legacy_value(blockdevice_t *device, uint32_t address, const char *key,
+                                     const char *value) {
+    return program_record(device, address, key, value, strlen(value), 0, 0);
+}
+
+static void assert_text(kvs_t *kvs, const char *key, const char *expected) {
+    char buffer[128];
+    size_t size = 0;
+    int ret = kvs->get(kvs, key, buffer, sizeof(buffer), &size, 0);
+    assert(ret == KVSTORE_SUCCESS);
+    assert(size == strlen(expected));
+    assert(memcmp(buffer, expected, size) == 0);
+}
+
+static void assert_missing(kvs_t *kvs, const char *key) {
+    char buffer[16];
+    size_t size = 0;
+    int ret = kvs->get(kvs, key, buffer, sizeof(buffer), &size, 0);
+    assert(ret == KVSTORE_ERROR_ITEM_NOT_FOUND);
+}
+
+static void test_bank_layout(void) {
+    test_printf("bank layout");
+
+    test_device_t device;
+    test_device_open(&device, TEST_DEVICE_SIZE, TEST_ERASE_SIZE);
+
+    kvs_t *kvs = kvs_logkvs_create(&device.view);
+    assert(kvs != NULL);
+    kvs_logkvs_context_t *context = kvs->context;
+    assert(context->bank_params[0].address == 0);
+    assert(context->bank_params[0].size == NEW_BANK_SIZE);
+    assert(context->bank_params[1].address == NEW_BANK_SIZE);
+    assert(context->bank_params[1].size == NEW_BANK_SIZE);
+    assert(context->size == NEW_BANK_SIZE);
+
+    int ret = kvs->set(kvs, "layout", "persisted", strlen("persisted"), 0);
+    assert(ret == KVSTORE_SUCCESS);
+    kvs_logkvs_free(kvs);
+
+    kvs = kvs_logkvs_create(&device.view);
+    assert(kvs != NULL);
+    context = kvs->context;
+    assert(context->bank_params[0].size == NEW_BANK_SIZE);
+    assert(context->bank_params[1].address == NEW_BANK_SIZE);
+    assert(context->num_keys == 1);
+    assert_text(kvs, "layout", "persisted");
+    kvs_logkvs_free(kvs);
+    test_device_close(&device);
+
+    printf(COLOR_GREEN("ok\n"));
+}
+
+static void test_read_record_key_check(void) {
+    test_printf("read_record key check");
+
+    test_device_t device;
+    test_device_open(&device, TEST_DEVICE_SIZE, TEST_ERASE_SIZE);
+
+    uint32_t offset = program_legacy_master(&device.view, 0, 1);
+    program_legacy_value(&device.view, offset, "counter", "1");
+
+    test_master_record_t fake_master = {.version = 5, .kvstore_revision = 0};
+    program_record(&device.view, LEGACY_BANK_SIZE, "L", &fake_master, sizeof(fake_master), 0, 0);
+
+    kvs_t *kvs = kvs_logkvs_create(&device.view);
+    assert(kvs != NULL);
+    kvs_logkvs_context_t *context = kvs->context;
+    assert(context->active_bank == 1);
+    assert(context->bank_version == 2);
+    assert_text(kvs, "counter", "1");
+    assert_missing(kvs, "L");
+    kvs_logkvs_free(kvs);
+    test_device_close(&device);
+
+    printf(COLOR_GREEN("ok\n"));
+}
+
+static void test_migration_legacy_bank1(void) {
+    test_printf("migration from legacy bank 1");
+
+    test_device_t device;
+    test_device_open(&device, TEST_DEVICE_SIZE, TEST_ERASE_SIZE);
+
+    uint32_t offset = program_legacy_master(&device.view, 0, 1);
+    program_legacy_value(&device.view, offset, "stale", "old-bank0");
+
+    offset = program_legacy_master(&device.view, LEGACY_BANK_SIZE, 2);
+    const size_t filler_size = 249794;
+    uint8_t *filler = malloc(filler_size);
+    assert(filler != NULL);
+    for (size_t i = 0; i < filler_size; i++)
+        filler[i] = (uint8_t)(i * 31 + 7);
+    offset = program_record(&device.view, offset, "filler", filler, filler_size, 0, 0);
+    assert(offset == NEW_BANK_SIZE);
+    offset = program_legacy_value(&device.view, offset, "tail", "bank1");
+    program_legacy_value(&device.view, offset, "setting", "from-bank1");
+
+    kvs_t *kvs = kvs_logkvs_create(&device.view);
+    assert(kvs != NULL);
+    kvs_logkvs_context_t *context = kvs->context;
+    assert(context->active_bank == 0);
+    assert(context->bank_version == 3);
+    assert(context->num_keys == 3);
+    assert_text(kvs, "tail", "bank1");
+    assert_text(kvs, "setting", "from-bank1");
+    assert_missing(kvs, "stale");
+
+    uint8_t *buffer = malloc(filler_size);
+    assert(buffer != NULL);
+    size_t size = 0;
+    int ret = kvs->get(kvs, "filler", buffer, filler_size, &size, 0);
+    assert(ret == KVSTORE_SUCCESS);
+    assert(size == filler_size);
+    assert(memcmp(buffer, filler, filler_size) == 0);
+    free(buffer);
+    free(filler);
+    kvs_logkvs_free(kvs);
+
+    kvs = kvs_logkvs_create(&device.view);
+    assert(kvs != NULL);
+    assert_text(kvs, "tail", "bank1");
+    assert_text(kvs, "setting", "from-bank1");
+    assert_missing(kvs, "stale");
+    kvs_logkvs_free(kvs);
+    test_device_close(&device);
+
+    printf(COLOR_GREEN("ok\n"));
+}
+
+static void test_migration_legacy_bank0(void) {
+    test_printf("migration from legacy bank 0");
+
+    test_device_t device;
+    test_device_open(&device, TEST_DEVICE_SIZE, TEST_ERASE_SIZE);
+
+    uint32_t offset = program_legacy_master(&device.view, 0, 5);
+    offset = program_legacy_value(&device.view, offset, "setting", "from-bank0");
+    program_legacy_value(&device.view, offset, "number", "123");
+
+    offset = program_legacy_master(&device.view, LEGACY_BANK_SIZE, 4);
+    program_legacy_value(&device.view, offset, "stale", "old-bank1");
+
+    kvs_t *kvs = kvs_logkvs_create(&device.view);
+    assert(kvs != NULL);
+    kvs_logkvs_context_t *context = kvs->context;
+    assert(context->active_bank == 1);
+    assert(context->bank_version == 6);
+    assert(context->num_keys == 2);
+    assert_text(kvs, "setting", "from-bank0");
+    assert_text(kvs, "number", "123");
+    assert_missing(kvs, "stale");
+    kvs_logkvs_free(kvs);
+
+    kvs = kvs_logkvs_create(&device.view);
+    assert(kvs != NULL);
+    context = kvs->context;
+    assert(context->active_bank == 1);
+    assert_text(kvs, "setting", "from-bank0");
+    assert_text(kvs, "number", "123");
+    assert_missing(kvs, "stale");
+    kvs_logkvs_free(kvs);
+    test_device_close(&device);
+
+    printf(COLOR_GREEN("ok\n"));
+}
+
+static void write_interrupted_fixture(blockdevice_t *device, uint8_t source) {
+    int ret = device->erase(device, 0, device->size(device));
+    assert(ret == 0);
+
+    uint16_t version0 = (source == 0) ? 5 : 1;
+    uint16_t version1 = (source == 1) ? 2 : 4;
+    uint8_t filler[3000];
+    for (size_t i = 0; i < sizeof(filler); i++)
+        filler[i] = (uint8_t)(i * 7 + 1);
+
+    uint32_t offset = program_legacy_master(device, 0, version0);
+    if (source == 0) {
+        offset = program_legacy_value(device, offset, "setting", "from-bank0");
+        offset = program_record(device, offset, "filler", filler, sizeof(filler), 0, 0);
+        program_legacy_value(device, offset, "counter", "42");
+    } else {
+        program_legacy_value(device, offset, "stale", "old-bank0");
+    }
+
+    offset = program_legacy_master(device, LEGACY_BANK_SIZE, version1);
+    if (source == 1) {
+        offset = program_legacy_value(device, offset, "setting", "from-bank1");
+        offset = program_record(device, offset, "filler", filler, sizeof(filler), 0, 0);
+        program_legacy_value(device, offset, "counter", "42");
+    } else {
+        program_legacy_value(device, offset, "stale", "old-bank1");
+    }
+}
+
+static void assert_interrupted_fixture_values(kvs_t *kvs, uint8_t source) {
+    if (source == 0)
+        assert_text(kvs, "setting", "from-bank0");
+    else
+        assert_text(kvs, "setting", "from-bank1");
+    assert_text(kvs, "counter", "42");
+    assert_missing(kvs, "stale");
+
+    uint8_t filler[3000];
+    for (size_t i = 0; i < sizeof(filler); i++)
+        filler[i] = (uint8_t)(i * 7 + 1);
+    uint8_t buffer[3000];
+    size_t size = 0;
+    int ret = kvs->get(kvs, "filler", buffer, sizeof(buffer), &size, 0);
+    assert(ret == KVSTORE_SUCCESS);
+    assert(size == sizeof(filler));
+    assert(memcmp(buffer, filler, sizeof(filler)) == 0);
+}
+
+static void test_migration_interrupted(uint8_t source) {
+    test_printf("migration interrupted (bank %u)", source);
+
+    test_device_t device;
+    test_device_open(&device, TEST_DEVICE_SIZE, TEST_ERASE_SIZE);
+
+    write_interrupted_fixture(&device.view, source);
+    blockdevice_t *fault = blockdevice_fault_create(&device.view);
+    assert(fault != NULL);
+    kvs_t *kvs = kvs_logkvs_create(fault);
+    assert(kvs != NULL);
+    assert_interrupted_fixture_values(kvs, source);
+    uint32_t program_count = blockdevice_fault_program_count(fault);
+    assert(program_count > 2);
+    kvs_logkvs_free(kvs);
+    blockdevice_fault_free(fault);
+
+    for (uint32_t fault_at = 1; fault_at <= program_count; fault_at++) {
+        write_interrupted_fixture(&device.view, source);
+        fault = blockdevice_fault_create(&device.view);
+        assert(fault != NULL);
+        blockdevice_fault_set_fault_from(fault, fault_at);
+        kvs = kvs_logkvs_create(fault);
+        if (kvs != NULL) {
+            assert_interrupted_fixture_values(kvs, source);
+            kvs_logkvs_free(kvs);
+        }
+        blockdevice_fault_free(fault);
+
+        fault = blockdevice_fault_create(&device.view);
+        assert(fault != NULL);
+        kvs = kvs_logkvs_create(fault);
+        assert(kvs != NULL);
+        assert_interrupted_fixture_values(kvs, source);
+        kvs_logkvs_free(kvs);
+        blockdevice_fault_free(fault);
+    }
+
+    test_device_close(&device);
+    printf(COLOR_GREEN("ok\n"));
+}
+
+static void test_same_geometry_compatibility(void) {
+    test_printf("legacy data with same geometry");
+
+    test_device_t device;
+    size_t size = 128 * 1024;
+    test_device_open(&device, size, 512);
+
+    uint32_t offset = program_legacy_master(&device.view, 0, 1);
+    offset = program_legacy_value(&device.view, offset, "legacy", "value");
+    program_legacy_value(&device.view, offset, "other", "kept");
+
+    kvs_t *kvs = kvs_logkvs_create(&device.view);
+    assert(kvs != NULL);
+    kvs_logkvs_context_t *context = kvs->context;
+    assert(context->bank_params[0].size == 64 * 1024);
+    assert_text(kvs, "legacy", "value");
+    assert_text(kvs, "other", "kept");
+
+    int ret = kvs->set(kvs, "new", "record", strlen("record"), 0);
+    assert(ret == KVSTORE_SUCCESS);
+    uint8_t filler[512];
+    memset(filler, 0x5A, sizeof(filler));
+    uint8_t active = context->active_bank;
+    while (context->active_bank == active) {
+        ret = kvs->set(kvs, "filler", filler, sizeof(filler), 0);
+        assert(ret == KVSTORE_SUCCESS);
+    }
+    assert_text(kvs, "legacy", "value");
+    assert_text(kvs, "new", "record");
+    kvs_logkvs_free(kvs);
+
+    kvs = kvs_logkvs_create(&device.view);
+    assert(kvs != NULL);
+    assert_text(kvs, "legacy", "value");
+    assert_text(kvs, "new", "record");
+    assert_text(kvs, "other", "kept");
+    kvs_logkvs_free(kvs);
+    test_device_close(&device);
+
+    printf(COLOR_GREEN("ok\n"));
+}
+
+static void test_nvm_layout_tests(void) {
+    test_bank_layout();
+    test_read_record_key_check();
+    test_migration_legacy_bank1();
+    test_migration_legacy_bank0();
+    test_migration_interrupted(1);
+    test_migration_interrupted(0);
+    test_same_geometry_compatibility();
+}
+#endif
 
 void test_kvstore_logkvs(void) {
 #if PICO_ON_DEVICE
@@ -450,7 +828,11 @@ void test_kvstore_logkvs(void) {
     test_reboot_after_every_set(device);
     test_torn_invalidation(device);
     test_torn_header(device);
-    test_older_format_ignored(device);
+    test_older_format_migrated(device);
     cleanup(device);
     blockdevice_test_free(device);
+#if !PICO_ON_DEVICE
+    printf("Log Key-Value Store, Layout and Migration:\n");
+    test_nvm_layout_tests();
+#endif
 }
